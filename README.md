@@ -41,7 +41,14 @@ Pizarra en tiempo real para varias PCs. No necesita servidor propio: es una pág
 | Flechas | Mover selección |
 | Rueda / Ctrl+Rueda | Desplazar / Zoom |
 
-También puedes arrastrar imágenes desde el explorador de archivos, cambiar el color o grosor de lo seleccionado y descargar la pizarra como PNG (💾).
+También puedes arrastrar imágenes desde el explorador de archivos y cambiar el color o grosor de lo seleccionado.
+
+## Archivos y descargas
+
+- **Subir archivos:** arrastra cualquier archivo (PDF, Word, Excel, ZIP, etc.) a la pizarra, usa el botón 📎 o pégalo con Ctrl+V. Aparece como una tarjeta y les llega a todos los conectados. Máximo 10 MB por archivo.
+- **Descargar un archivo o una imagen:** doble clic sobre él, o selecciónalo y pulsa 💾.
+- **Descargar la pizarra:** 💾 sin nada seleccionado guarda toda la pizarra como PNG; con varios elementos seleccionados, guarda solo esos.
+- Los archivos son temporales como todo lo demás: al cerrarse la sesión se borran de todas las PCs.
 
 ## Publicar en GitHub Pages
 

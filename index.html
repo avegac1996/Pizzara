@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
   <title>Pizarra colaborativa</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🖍️</text></svg>" />
-  <link rel="stylesheet" href="style.css?v=4" />
+  <link rel="stylesheet" href="style.css?v=5" />
   <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 </head>
 <body>
@@ -41,11 +41,12 @@
     <button class="tool" data-tool="eraser" title="Borrador (E)">🧽</button>
     <span class="sep v"></span>
     <button class="tool" id="btnImage" title="Insertar imagen">🖼️</button>
+    <button class="tool" id="btnFile" title="Subir archivo (o arrástralo a la pizarra)">📎</button>
     <button class="tool" id="btnUndo" title="Deshacer (Ctrl+Z)">↶</button>
     <button class="tool" id="btnRedo" title="Rehacer (Ctrl+Y)">↷</button>
     <button class="tool" id="btnDelete" title="Borrar selección (Supr)">🗑️</button>
     <button class="tool" id="btnClear" title="Limpiar toda la pizarra">🧹</button>
-    <button class="tool" id="btnExport" title="Descargar como PNG">💾</button>
+    <button class="tool" id="btnExport" title="Descargar: la imagen o archivo seleccionado, o la pizarra como PNG">💾</button>
   </nav>
 
   <!-- Estilo -->
@@ -67,6 +68,7 @@
 
   <div id="toast" class="toast"></div>
   <input type="file" id="fileInput" accept="image/*" hidden />
+  <input type="file" id="anyFileInput" multiple hidden />
 
   <!-- Pantalla de inicio -->
   <div id="lobby" class="overlay">
@@ -99,6 +101,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

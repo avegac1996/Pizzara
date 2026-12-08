@@ -24,6 +24,7 @@ const newZ = () => Date.now() + Math.random();
 
 /* ------------------------------ estado ------------------------------ */
 const objects = new Map(); // id -> objeto
+const blobs = new Map();   // archivos subidos: bid -> data URL (solo en memoria, se borran al cerrar la sesión)
 const view = { x: 0, y: 0, s: 1 };
 let tool = 'pen', color = COLORS[0], width = 4, fill = false;
 let selection = new Set();
@@ -183,6 +184,7 @@ function scaleObj(o, bb, nb) {
     case 'path': return { ...o, pts: o.pts.map(([x, y]) => [fx(x), fy(y)]) };
     case 'line': case 'arrow': return { ...o, x1: fx(o.x1), y1: fy(o.y1), x2: fx(o.x2), y2: fy(o.y2) };
     case 'text': return { ...o, x: fx(o.x), y: fy(o.y), size: Math.max(6, o.size * sy) };
+    case 'file': return { ...o, x: fx(o.x), y: fy(o.y) };
     default: return { ...o, x: fx(o.x), y: fy(o.y), w: o.w * sx, h: o.h * sy };
   }
 }
@@ -260,8 +262,44 @@ function drawObj(c, o) {
       else { c.fillStyle = '#eee'; c.fillRect(b.x, b.y, b.w, b.h); }
       break;
     }
+    case 'file': drawFileCard(c, o); break;
   }
   c.restore();
+}
+
+function fmtSize(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(0) + ' KB';
+  return (n / 1048576).toFixed(1) + ' MB';
+}
+
+function fitText(c, t, max) {
+  if (c.measureText(t).width <= max) return t;
+  while (t.length > 1 && c.measureText(t + '…').width > max) t = t.slice(0, -1);
+  return t + '…';
+}
+
+function rrect(c, x, y, w, h, r) {
+  c.beginPath();
+  if (c.roundRect) c.roundRect(x, y, w, h, r); else c.rect(x, y, w, h);
+}
+
+function drawFileCard(c, o) {
+  const { x, y, w, h } = o;
+  const ready = blobs.has(o.bid);
+  c.globalAlpha = 1;
+  c.fillStyle = '#fff'; c.strokeStyle = '#d0d0cc'; c.lineWidth = 1.5;
+  rrect(c, x, y, w, h, 10); c.fill(); c.stroke();
+  const ext = ((o.name.match(/\.([a-z0-9]{1,5})$/i) || [])[1] || 'FILE').toUpperCase();
+  c.fillStyle = ready ? '#4a8cff' : '#b9c9e6';
+  rrect(c, x + 10, y + 10, 44, h - 20, 6); c.fill();
+  c.fillStyle = '#fff'; c.font = `bold 12px ${FONT}`; c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.fillText(fitText(c, ext, 40), x + 32, y + h / 2);
+  c.textAlign = 'left'; c.textBaseline = 'top';
+  c.fillStyle = '#1e1e1e'; c.font = `600 14px ${FONT}`;
+  c.fillText(fitText(c, o.name, w - 76), x + 64, y + 13);
+  c.fillStyle = '#777'; c.font = `12px ${FONT}`;
+  c.fillText(fitText(c, ready ? `${fmtSize(o.size)} · doble clic para descargar` : `${fmtSize(o.size)} · recibiendo…`, w - 76), x + 64, y + 36);
 }
 
 function draw() {
@@ -682,6 +720,7 @@ cv.addEventListener('dblclick', (e) => {
   const p = toWorld(e.clientX, e.clientY);
   const hit = topHit(p);
   if (hit && hit.type === 'text') startEdit(hit);
+  else if (hit && (hit.type === 'file' || hit.type === 'image')) downloadObj(hit);
   else if (!hit) startEdit(null, p);
 });
 
@@ -805,8 +844,10 @@ document.addEventListener('paste', async (e) => {
 
   // 2) imágenes (captura de pantalla, imagen copiada)
   for (const item of dt.items || []) {
-    if (item.kind === 'file' && item.type.startsWith('image/')) {
-      await addImage(item.getAsFile(), mouseWorld);
+    if (item.kind === 'file') {
+      const f = item.getAsFile();
+      if (item.type.startsWith('image/')) await addImage(f, mouseWorld);
+      else await addFile(f, mouseWorld);
       return;
     }
   }
@@ -889,12 +930,60 @@ async function addImage(blob, at) {
   setTool('select');
 }
 
-// arrastrar y soltar imágenes
+// Archivos (cualquier tipo): se guardan solo en memoria y se borran al cerrar la sesión.
+const MAX_FILE = 10 * 1024 * 1024;
+function readDataURL(f) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
+}
+
+async function addFile(f, at) {
+  if (!f || !net.role) return;
+  if (f.size > MAX_FILE) { toast(`"${f.name}" pesa ${fmtSize(f.size)}. El máximo es ${fmtSize(MAX_FILE)}.`); return; }
+  let d;
+  try { d = await readDataURL(f); } catch (_) { toast('No se pudo leer el archivo'); return; }
+  const bid = rid() + rid();
+  blobs.set(bid, d);
+  send({ t: 'blob', bid, d });
+  const w = 260, h = 64;
+  const o = { id: rid(), type: 'file', z: newZ(), bid, name: f.name || 'archivo', size: f.size, mime: f.type || '', x: at.x - w / 2, y: at.y - h / 2, w, h };
+  commit([{ id: o.id, before: null, after: o }]);
+  selection = new Set([o.id]);
+  setTool('select');
+  if (f.size > 1048576) toast(`Enviando "${o.name}"…`);
+}
+
+async function addFiles(list, at) {
+  let i = 0;
+  for (const f of list) {
+    const p = { x: at.x + i * 30 / view.s, y: at.y + i * 74 / view.s };
+    if (f.type.startsWith('image/')) await addImage(f, p); else await addFile(f, p);
+    i++;
+  }
+}
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 4000);
+}
+
+async function downloadObj(o) {
+  const d = o.type === 'file' ? blobs.get(o.bid) : o.src;
+  if (!d) { toast('El archivo todavía se está recibiendo'); return; }
+  const blob = await (await fetch(d)).blob();
+  const name = o.name || `imagen-${net.code || 'pizarra'}.${(blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`;
+  saveBlob(blob, name);
+}
+
+// arrastrar y soltar archivos e imágenes
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', async (e) => {
   e.preventDefault();
-  const p = toWorld(e.clientX, e.clientY);
-  for (const f of e.dataTransfer.files) if (f.type.startsWith('image/')) await addImage(f, p);
+  if (!net.role || !e.dataTransfer || !e.dataTransfer.files.length) return;
+  await addFiles([...e.dataTransfer.files], toWorld(e.clientX, e.clientY));
 });
 
 /* ------------------------------ teclado ------------------------------ */
@@ -962,7 +1051,7 @@ function restyleSelection(fn) {
   const ch = [];
   for (const id of selection) {
     const o = objects.get(id);
-    if (!o || o.type === 'image') continue;
+    if (!o || o.type === 'image' || o.type === 'file') continue;
     const n = fn(o);
     if (n) ch.push({ id, before: o, after: n });
   }
@@ -1017,6 +1106,12 @@ $('#btnDelete').onclick = deleteSelection;
 $('#btnClear').onclick = clearAll;
 $('#btnExport').onclick = exportPNG;
 $('#btnImage').onclick = () => $('#fileInput').click();
+$('#btnFile').onclick = () => $('#anyFileInput').click();
+$('#anyFileInput').addEventListener('change', async (e) => {
+  const list = [...e.target.files];
+  e.target.value = '';
+  await addFiles(list, toWorld(innerWidth / 2, innerHeight / 2));
+});
 $('#fileInput').addEventListener('change', async (e) => {
   const f = e.target.files[0];
   e.target.value = '';
@@ -1026,23 +1121,30 @@ $('#zoomIn').onclick = () => zoomAt(innerWidth / 2, innerHeight / 2, view.s * 1.
 $('#zoomOut').onclick = () => zoomAt(innerWidth / 2, innerHeight / 2, view.s / 1.25);
 $('#zoomReset').onclick = () => zoomAt(innerWidth / 2, innerHeight / 2, 1);
 
+// 💾: con una imagen o un archivo seleccionado lo descarga tal cual; si no, guarda la pizarra
+// (o lo seleccionado) como PNG.
 function exportPNG() {
-  const all = sorted();
+  const sel = sorted().filter((o) => selection.has(o.id));
+  if (sel.length === 1 && (sel[0].type === 'image' || sel[0].type === 'file')) { downloadObj(sel[0]); return; }
+  const all = sel.length ? sel : sorted();
   if (!all.length) { toast('La pizarra está vacía'); return; }
   const bb = unionBox(all), pad = 40;
-  const sc = Math.min(2, 8000 / Math.max(bb.w + pad * 2, bb.h + pad * 2));
+  const W = bb.w + pad * 2, H = bb.h + pad * 2;
+  // los navegadores fallan con lienzos enormes: se limita el tamaño
+  const sc = Math.min(2, 8000 / Math.max(W, H), Math.sqrt(16e6 / (W * H)));
   const c = document.createElement('canvas');
-  c.width = Math.ceil((bb.w + pad * 2) * sc);
-  c.height = Math.ceil((bb.h + pad * 2) * sc);
+  c.width = Math.max(1, Math.ceil(W * sc));
+  c.height = Math.max(1, Math.ceil(H * sc));
   const x = c.getContext('2d');
   x.fillStyle = '#fff';
   x.fillRect(0, 0, c.width, c.height);
   x.setTransform(sc, 0, 0, sc, (pad - bb.x) * sc, (pad - bb.y) * sc);
   all.forEach((o) => drawObj(x, o));
-  const a = document.createElement('a');
-  a.download = `pizarra-${net.code || 'local'}.png`;
-  a.href = c.toDataURL('image/png');
-  a.click();
+  c.toBlob((b) => {
+    if (!b) { toast('No se pudo generar la imagen'); return; }
+    saveBlob(b, `pizarra-${net.code || 'local'}.png`);
+    toast('Descargando PNG…');
+  }, 'image/png');
 }
 
 
@@ -1148,11 +1250,17 @@ function handle(m) {
     if (c.got === c.n) { net.chunks.delete(m.id); try { handle(JSON.parse(c.parts.join(''))); } catch (_) { /* nada */ } }
     return;
   }
+  if (m.t === 'blob') {
+    if (m.bid && typeof m.d === 'string') { blobs.set(m.bid, m.d); requestDraw(); }
+    return;
+  }
   if (net.role === 'host') {
     switch (m.t) {
       case 'hello':
         net.peers.set(m.f, { user: m.user, last: Date.now() });
-        send({ t: 'init', to: m.f, objects: [...objects.values()], expires: net.expires });
+        const objs = [...objects.values()];
+        const bl = [...new Set(objs.filter((o) => o.type === 'file').map((o) => o.bid))].filter((b) => blobs.has(b)).map((b) => [b, blobs.get(b)]);
+        send({ t: 'init', to: m.f, objects: objs, blobs: bl, expires: net.expires });
         broadcastPeers();
         toast(`${m.user && m.user.name || 'Alguien'} se unió`);
         break;
@@ -1170,6 +1278,7 @@ function handle(m) {
         net.lastHost = Date.now();
         objects.clear();
         for (const o of m.objects || []) objects.set(o.id, o);
+        for (const [b, d] of m.blobs || []) blobs.set(b, d);
         for (const ops of net.queue) applyRemoteOps(ops);
         net.queue = [];
         net.ready = true;
@@ -1345,6 +1454,7 @@ function endSession(message) {
   closeClient(400);
   resetNet();
   objects.clear();
+  blobs.clear();
   selection.clear();
   undoStack.length = 0;
   redoStack.length = 0;
