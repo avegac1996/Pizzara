@@ -47,7 +47,7 @@ También puedes arrastrar imágenes desde el explorador de archivos y cambiar el
 
 ## Archivos y descargas
 
-- **Subir archivos:** arrastra cualquier archivo (PDF, Word, Excel, ZIP, etc.) a la pizarra, usa el botón 📎 o pégalo con Ctrl+V. Aparece como una tarjeta y les llega a todos los conectados. Máximo 10 MB por archivo.
+- **Subir archivos:** arrastra cualquier archivo (PDF, Word, Excel, ZIP, etc.) a la pizarra, usa el botón 📎 o pégalo con Ctrl+V. Aparece como una tarjeta y les llega a todos los conectados; la tarjeta muestra el avance ("enviando… 40%" / "recibiendo… 40%"). Máximo 10 MB por archivo; uno de 10 MB tarda alrededor de un minuto. Si se pierde algún trozo, el archivo se vuelve a pedir solo.
 - **Descargar un archivo o una imagen:** doble clic sobre él, o selecciónalo y pulsa 💾.
 - **Descargar la pizarra:** 💾 sin nada seleccionado guarda toda la pizarra como PNG; con varios elementos seleccionados, guarda solo esos.
 - Los archivos son temporales como todo lo demás: al cerrarse la sesión se borran de todas las PCs.
@@ -69,6 +69,6 @@ Abre `http://localhost:8080` en dos pestañas o en dos PCs de la misma red.
 ## Limitaciones
 
 - Usa los servidores MQTT públicos y gratuitos de EMQX (y de HiveMQ como respaldo). Solo reenvían mensajes cifrados y no guardan nada, pero no tienen garantía de servicio.
-- Si la conexión del anfitrión se corta, la sesión termina para todos.
+- Si la conexión del anfitrión se corta, los demás lo esperan hasta 45 segundos; si no vuelve, la sesión termina para todos.
 - El código de acceso se comprueba en el navegador (como hash) y además es parte de la clave de cifrado: sin él no se puede leer ni escribir en un tablero. Como la página es pública, no es una protección fuerte: sirve para que no entre cualquiera por accidente.
 - La sesión existe mientras la pestaña del anfitrión esté abierta; para que dure la semana completa, esa pestaña debe seguir abierta.

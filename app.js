@@ -287,6 +287,13 @@ function rrect(c, x, y, w, h, r) {
 function drawFileCard(c, o) {
   const { x, y, w, h } = o;
   const ready = blobs.has(o.bid);
+  let state = `${fmtSize(o.size)} · doble clic para descargar`;
+  if (!ready) {
+    const rx = [...net.chunks.values()].find((c) => c.b === o.bid);
+    state = `${fmtSize(o.size)} · recibiendo… ${rx ? Math.round(rx.got / rx.n * 100) + '%' : ''}`;
+  } else if (net.upProgress.has(o.bid)) {
+    state = `${fmtSize(o.size)} · enviando… ${Math.round(net.upProgress.get(o.bid) * 100)}%`;
+  }
   c.globalAlpha = 1;
   c.fillStyle = '#fff'; c.strokeStyle = '#d0d0cc'; c.lineWidth = 1.5;
   rrect(c, x, y, w, h, 10); c.fill(); c.stroke();
@@ -299,7 +306,7 @@ function drawFileCard(c, o) {
   c.fillStyle = '#1e1e1e'; c.font = `600 14px ${FONT}`;
   c.fillText(fitText(c, o.name, w - 76), x + 64, y + 13);
   c.fillStyle = '#777'; c.font = `12px ${FONT}`;
-  c.fillText(fitText(c, ready ? `${fmtSize(o.size)} · doble clic para descargar` : `${fmtSize(o.size)} · recibiendo…`, w - 76), x + 64, y + 36);
+  c.fillText(fitText(c, state, w - 76), x + 64, y + 36);
 }
 
 function draw() {
@@ -943,13 +950,12 @@ async function addFile(f, at) {
   try { d = await readDataURL(f); } catch (_) { toast('No se pudo leer el archivo'); return; }
   const bid = rid() + rid();
   blobs.set(bid, d);
-  send({ t: 'blob', bid, d });
   const w = 260, h = 64;
-  const o = { id: rid(), type: 'file', z: newZ(), bid, name: f.name || 'archivo', size: f.size, mime: f.type || '', x: at.x - w / 2, y: at.y - h / 2, w, h };
+  const o = { id: rid(), type: 'file', z: newZ(), bid, by: me.id, name: f.name || 'archivo', size: f.size, mime: f.type || '', x: at.x - w / 2, y: at.y - h / 2, w, h };
   commit([{ id: o.id, before: null, after: o }]);
+  sendBlob(bid);
   selection = new Set([o.id]);
   setTool('select');
-  if (f.size > 1048576) toast(`Enviando "${o.name}"…`);
 }
 
 async function addFiles(list, at) {
@@ -1184,7 +1190,10 @@ const net = {
   queue: [],
   chunks: new Map(),
   onInit: null,
-  syncWait: false,     // se pulsó 🔄 y se espera la respuesta del anfitrión
+  syncWait: false,
+  sending: new Set(),    // archivos que se están enviando
+  upProgress: new Map(), // bid -> avance del envío (0..1)
+  rxSeen: new Map(),     // bid -> última vez que llegó un trozo     // se pulsó 🔄 y se espera la respuesta del anfitrión
   endBytes: null,      // aviso de "fin" ya cifrado, para enviarlo al cerrar la pestaña
 };
 
@@ -1209,26 +1218,66 @@ async function decryptMsg(buf) {
   return JSON.parse(new TextDecoder().decode(pt));
 }
 
-// Envío en orden (el cifrado es asíncrono) y en trozos si el mensaje es grande (imágenes).
+// Dos colas de envío: una rápida (trazos, cursores, avisos) y otra para lo pesado (archivos y la
+// pizarra completa). Lo pesado va en trozos, esperando la confirmación del servidor antes de mandar
+// el siguiente: los servidores públicos cortan la conexión si se les envía mucho de golpe.
 let sendChain = Promise.resolve();
+let bulkChain = Promise.resolve();
+const BULK = new Set(['blob', 'init']);
+
 function send(msg) {
   const c = net.client, key = net.key, topic = net.topic;
-  if (!c || !key) return;
+  if (!c || !key) return Promise.resolve();
   msg.f = me.id;
   const s = JSON.stringify(msg);
-  const qos = msg.t === 'cursor' || msg.t === 'ping' ? 0 : 1;
-  const parts = [];
-  if (s.length <= CHUNK) parts.push(s);
-  else {
-    const id = rid(), n = Math.ceil(s.length / CHUNK);
-    for (let i = 0; i < n; i++) parts.push(JSON.stringify({ f: me.id, t: 'chunk', id, i, n, d: s.slice(i * CHUNK, (i + 1) * CHUNK) }));
-  }
-  sendChain = sendChain.then(async () => {
-    for (const p of parts) {
-      const b = await encryptStr(p, key);
+  if (!BULK.has(msg.t) && s.length <= CHUNK) {
+    const qos = msg.t === 'cursor' || msg.t === 'ping' ? 0 : 1;
+    sendChain = sendChain.then(async () => {
+      const b = await encryptStr(s, key);
       if (c.connected) c.publish(topic, b, { qos });
+    }).catch((e) => console.warn('envío', e));
+    return sendChain;
+  }
+  const n = Math.ceil(s.length / CHUNK), id = rid();
+  const bid = msg.t === 'blob' ? msg.bid : null;
+  bulkChain = bulkChain.then(async () => {
+    for (let i = 0; i < n; i++) {
+      if (net.client !== c) return; // la sesión terminó
+      const part = n === 1 ? s : JSON.stringify({ f: me.id, t: 'chunk', id, i, n, b: bid, d: s.slice(i * CHUNK, (i + 1) * CHUNK) });
+      const b = await encryptStr(part, key);
+      // si se cortó la conexión, espera a que vuelva (hasta 60 s) en vez de perder el trozo
+      for (let w = 0; !c.connected && w < 120; w++) await sleep(500);
+      if (!c.connected || net.client !== c) return;
+      await new Promise((res) => {
+        const t = setTimeout(res, 15000);
+        c.publish(topic, b, { qos: 1 }, () => { clearTimeout(t); res(); });
+      });
+      if (bid) { net.upProgress.set(bid, (i + 1) / n); requestDraw(); }
+      if (n > 1) await sleep(25);
     }
-  }).catch((e) => console.warn('envío', e));
+  }).catch((e) => console.warn('envío', e)).finally(() => { if (bid) { net.upProgress.delete(bid); net.sending.delete(bid); requestDraw(); } });
+  return bulkChain;
+}
+
+// Envía un archivo (una sola vez a la vez por archivo).
+function sendBlob(bid) {
+  if (!blobs.has(bid) || net.sending.has(bid)) return;
+  net.sending.add(bid);
+  net.upProgress.set(bid, 0);
+  send({ t: 'blob', bid, d: blobs.get(bid) });
+}
+
+// Pide los archivos que faltan (por ejemplo, si se perdió algún trozo o si recién te uniste).
+let lastNeed = 0;
+function requestMissing() {
+  if (!net.role || (net.role === 'client' && !net.ready)) return;
+  const now = Date.now();
+  if (now - lastNeed < 6000) return;
+  const missing = [...new Set([...objects.values()].filter((o) => o.type === 'file' && !blobs.has(o.bid)).map((o) => o.bid))]
+    .filter((b) => !(net.rxSeen.get(b) > now - 10000)); // no pedir lo que se está recibiendo ahora
+  if (!missing.length) return;
+  lastNeed = now;
+  send({ t: 'need', bids: missing });
 }
 
 let recvChain = Promise.resolve();
@@ -1246,13 +1295,31 @@ function handle(m) {
   if (!m || m.f === me.id) return;
   if (m.t === 'chunk') {
     let c = net.chunks.get(m.id);
-    if (!c) { c = { n: m.n, parts: [], got: 0 }; net.chunks.set(m.id, c); }
+    if (!c) { c = { n: m.n, parts: [], got: 0, b: m.b || null }; net.chunks.set(m.id, c); }
     if (c.parts[m.i] === undefined) { c.parts[m.i] = m.d; c.got++; }
+    if (c.b) {
+      if (blobs.has(c.b)) { net.chunks.delete(m.id); return; } // ya lo tenemos
+      net.rxSeen.set(c.b, Date.now());
+      requestDraw();
+    }
     if (c.got === c.n) { net.chunks.delete(m.id); try { handle(JSON.parse(c.parts.join(''))); } catch (_) { /* nada */ } }
     return;
   }
   if (m.t === 'blob') {
-    if (m.bid && typeof m.d === 'string') { blobs.set(m.bid, m.d); requestDraw(); }
+    if (m.bid && typeof m.d === 'string') {
+      blobs.set(m.bid, m.d);
+      for (const [id, c] of net.chunks) if (c.b === m.bid) net.chunks.delete(id);
+      requestDraw();
+    }
+    return;
+  }
+  if (m.t === 'need') {
+    // responde el anfitrión; si no lo tiene, quien lo subió
+    for (const b of m.bids || []) {
+      if (!blobs.has(b)) continue;
+      const mine = [...objects.values()].some((o) => o.bid === b && o.by === me.id);
+      if (net.role === 'host' || mine) sendBlob(b);
+    }
     return;
   }
   if (net.role === 'host') {
@@ -1268,7 +1335,12 @@ function handle(m) {
         sendInit(m.f);
         broadcastPeers();
         break;
-      case 'ping': { const p = net.peers.get(m.f); if (p) p.last = Date.now(); break; }
+      case 'ping': {
+        const p = net.peers.get(m.f);
+        if (p) p.last = Date.now();
+        else if (m.user) { net.peers.set(m.f, { user: m.user, last: Date.now() }); broadcastPeers(); } // volvió tras un corte
+        break;
+      }
       case 'bye': dropPeer(m.f); break;
       case 'ops': applyRemoteOps(m.ops); break;
       case 'cursor': showCursor(m); break;
@@ -1296,6 +1368,12 @@ function handle(m) {
       case 'peers': if (m.f === net.hostId) renderPeople(m.list); break;
       case 'cursor': showCursor(m); break;
       case 'end':
+        if (net.ready && m.f === net.hostId && m.reason === 'lost') {
+          // el anfitrión perdió la conexión: se espera hasta 45 s a que vuelva
+          net.lastHost = Date.now() + 30000;
+          setStatus('wait', 'El anfitrión se desconectó, esperando…');
+          break;
+        }
         if (net.ready && m.f === net.hostId) endSession(m.reason === 'expired'
           ? 'La sesión llegó a su límite de 1 semana. Se cerró y se borró todo el contenido.'
           : 'El anfitrión finalizó la sesión. Se borró todo el contenido.');
@@ -1306,9 +1384,7 @@ function handle(m) {
 
 // Estado completo de la pizarra, para quien pide "Actualizar".
 function sendInit(to) {
-  const objs = [...objects.values()];
-  const bl = [...new Set(objs.filter((o) => o.type === 'file').map((o) => o.bid))].filter((b) => blobs.has(b)).map((b) => [b, blobs.get(b)]);
-  send({ t: 'init', to, objects: objs, blobs: bl, expires: net.expires });
+  send({ t: 'init', to, objects: [...objects.values()], expires: net.expires });
 }
 
 function applySnapshot(m) {
@@ -1394,6 +1470,7 @@ function connectBroker(topic, will) {
 function resetNet() {
   net.role = null; net.code = null; net.topic = null; net.key = null; net.hostId = null;
   net.peers = new Map(); net.lastHost = 0; net.expires = 0; net.ready = false; net.queue = []; net.syncWait = false;
+  net.sending = new Set(); net.upProgress = new Map(); net.rxSeen = new Map();
   net.chunks = new Map(); net.onInit = null; net.endBytes = null;
 }
 
@@ -1415,7 +1492,8 @@ async function createBoard() {
     net.expires = Date.now() + SESSION_MAX;
     net.endBytes = await encryptStr(JSON.stringify({ f: me.id, t: 'end', reason: 'host' }));
     // "testamento": si la pestaña del anfitrión se cierra o se cae, el servidor avisa a todos
-    const will = { topic: room.topic, payload: net.endBytes, qos: 1, retain: false };
+    const willBytes = await encryptStr(JSON.stringify({ f: me.id, t: 'end', reason: 'lost' }));
+    const will = { topic: room.topic, payload: willBytes, qos: 1, retain: false };
     net.client = await connectBroker(room.topic, will);
     net.client.on('message', onRaw);
     objects.clear();
@@ -1487,7 +1565,8 @@ setInterval(() => {
     endSession('La sesión llegó a su límite de 1 semana. Se cerró y se borró todo el contenido.');
     return;
   }
-  send({ t: 'ping' });
+  send({ t: 'ping', user: meInfo() });
+  requestMissing();
   if (net.role === 'host') {
     const now = Date.now();
     for (const [id, p] of net.peers) if (now - p.last > 15000) dropPeer(id);
@@ -1495,7 +1574,8 @@ setInterval(() => {
     endSession('Se perdió la conexión con el anfitrión. La sesión terminó.');
     return;
   }
-  setStatus(net.client && net.client.connected ? 'ok' : 'wait',
+  if (net.role === 'client' && net.lastHost > Date.now()) setStatus('wait', 'El anfitrión se desconectó, esperando…');
+  else setStatus(net.client && net.client.connected ? 'ok' : 'wait',
     net.client && net.client.connected ? (net.role === 'host' ? 'Conectado · anfitrión' : 'Conectado') : 'Reconectando…');
   updateExpiry();
 }, 3000);
