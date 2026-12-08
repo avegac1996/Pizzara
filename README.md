@@ -1,6 +1,6 @@
 # 🖍️ Pizarra colaborativa
 
-Pizarra en tiempo real para varias PCs. No necesita servidor propio: es una página estática (GitHub Pages) y las computadoras se conectan entre sí por WebRTC usando [PeerJS](https://peerjs.com/).
+Pizarra en tiempo real para varias PCs. No necesita servidor propio: es una página estática (GitHub Pages). Las computadoras se comunican a través de un servidor MQTT público por WebSocket seguro (funciona también en redes de empresa que bloquean WebRTC), y todo lo que viaja va cifrado con una clave que sale del código de acceso y del código del tablero.
 
 ## Cómo se usa
 
@@ -59,6 +59,7 @@ Abre `http://localhost:8080` en dos pestañas o en dos PCs de la misma red.
 
 ## Limitaciones
 
-- La conexión usa el servidor público gratuito de PeerJS para "presentar" a las PCs; después los datos van directo entre ellas. Algunas redes corporativas muy cerradas pueden bloquear WebRTC.
-- El código de acceso se comprueba en el navegador (como hash) y el anfitrión rechaza a quien no lo envíe. Como la página es pública, no es una protección fuerte: sirve para que no entre cualquiera por accidente.
+- Usa los servidores MQTT públicos y gratuitos de EMQX (y de HiveMQ como respaldo). Solo reenvían mensajes cifrados y no guardan nada, pero no tienen garantía de servicio.
+- Si la conexión del anfitrión se corta, la sesión termina para todos.
+- El código de acceso se comprueba en el navegador (como hash) y además es parte de la clave de cifrado: sin él no se puede leer ni escribir en un tablero. Como la página es pública, no es una protección fuerte: sirve para que no entre cualquiera por accidente.
 - La sesión existe mientras la pestaña del anfitrión esté abierta; para que dure la semana completa, esa pestaña debe seguir abierta.

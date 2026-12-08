@@ -2,13 +2,12 @@
 /* =========================================================================
    Pizarra colaborativa
    - Todo corre en el navegador (sirve en GitHub Pages).
-   - La conexión entre PCs es P2P con WebRTC usando PeerJS.
-   - Quien crea la pizarra es el "anfitrión": su código es el ID de la sesión.
-     Los demás se conectan a él con ese código; él reenvía los cambios a todos.
-   - Si el anfitrión se va, otro participante toma su lugar con el mismo código.
+   - Las PCs se comunican por un servidor MQTT público por WebSocket seguro,
+     con todos los mensajes cifrados (AES-GCM) con el código de acceso + código del tablero.
+   - Quien crea la pizarra es el "anfitrión": entrega el contenido a quien se une.
+     Si el anfitrión finaliza o sale, la sesión se cierra y se borra todo.
    ========================================================================= */
 
-const PREFIX = 'pizarra-colab-v1-';
 const ALPH = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const COLORS = ['#1e1e1e', '#e03131', '#2f9e44', '#1971c2', '#f08c00', '#9c36b5', '#ffffff'];
 const WIDTHS = [2, 4, 8, 16];
@@ -36,7 +35,7 @@ const undoStack = [], redoStack = [];
 
 const me = {
   id: rid(),
-  name: '',
+  name: 'Invitado ' + Math.floor(10 + Math.random() * 90),
   color: USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)],
 };
 const meInfo = () => ({ id: me.id, name: me.name, color: me.color });
@@ -1051,36 +1050,148 @@ function exportPNG() {
 // Código de acceso (solo lo conoce el desarrollador). Se guarda como hash SHA-256.
 const ACCESS_HASH = 'a2c0856afb1ddcc303bd7be6d29786e589f07ba03156d5b750312b63a2b56a23';
 const SESSION_MAX = 7 * 24 * 60 * 60 * 1000; // 1 semana
-let accessToken = null;
+let accessCode = null; // solo en memoria, para derivar la clave del tablero
 
 async function sha256(t) {
   const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t));
   return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
 
-/* ------------------------------ red (PeerJS) ------------------------------ */
+/* ------------------------------ red (MQTT por WebSocket) ------------------------------ */
+/*
+  Todos los participantes se conectan a un servidor MQTT público por WebSocket seguro (puerto web),
+  que pasa los firewalls donde WebRTC se bloquea. Cada tablero usa un canal propio cuyo nombre y
+  clave de cifrado (AES-GCM) salen del código de acceso + el código del tablero: sin el código de
+  acceso no se puede leer ni escribir nada. El servidor solo reenvía mensajes cifrados; no guarda nada.
+*/
+const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+const CHUNK = 60000;
+const enc = (s) => new TextEncoder().encode(s);
+
 const net = {
   role: null,          // 'host' | 'client' | null
   code: null,
-  peer: null,
-  hostConn: null,      // cliente -> anfitrión
-  conns: new Map(),    // anfitrión: peerId -> { conn, user, last }
+  client: null,        // conexión MQTT
+  topic: null,
+  key: null,
+  hostId: null,
+  peers: new Map(),    // anfitrión: id -> { user, last }
   lastHost: 0,
   expires: 0,
+  ready: false,
+  queue: [],
+  chunks: new Map(),
+  onInit: null,
+  endBytes: null,      // aviso de "fin" ya cifrado, para enviarlo al cerrar la pestaña
 };
 
-function send(msg, except) {
-  if (net.role === 'host') {
-    for (const e of net.conns.values()) {
-      if (e.conn !== except && e.conn.open) { try { e.conn.send(msg); } catch (_) { /* nada */ } }
+async function deriveRoom(code) {
+  const th = await sha256('pizarra-topic:' + accessCode + ':' + code);
+  const kb = await crypto.subtle.digest('SHA-256', enc('pizarra-key:' + accessCode + ':' + code));
+  const key = await crypto.subtle.importKey('raw', kb, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { topic: 'pzr-colab-v2/' + th.slice(0, 32), key };
+}
+
+async function encryptStr(s, key = net.key) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc(s)));
+  const out = new Uint8Array(12 + ct.length);
+  out.set(iv); out.set(ct, 12);
+  return out;
+}
+
+async function decryptMsg(buf) {
+  const u = new Uint8Array(buf);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(0, 12) }, net.key, u.slice(12));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+
+// Envío en orden (el cifrado es asíncrono) y en trozos si el mensaje es grande (imágenes).
+let sendChain = Promise.resolve();
+function send(msg) {
+  const c = net.client, key = net.key, topic = net.topic;
+  if (!c || !key) return;
+  msg.f = me.id;
+  const s = JSON.stringify(msg);
+  const qos = msg.t === 'cursor' || msg.t === 'ping' ? 0 : 1;
+  const parts = [];
+  if (s.length <= CHUNK) parts.push(s);
+  else {
+    const id = rid(), n = Math.ceil(s.length / CHUNK);
+    for (let i = 0; i < n; i++) parts.push(JSON.stringify({ f: me.id, t: 'chunk', id, i, n, d: s.slice(i * CHUNK, (i + 1) * CHUNK) }));
+  }
+  sendChain = sendChain.then(async () => {
+    for (const p of parts) {
+      const b = await encryptStr(p, key);
+      if (c.connected) c.publish(topic, b, { qos });
     }
-  } else if (net.role === 'client' && net.hostConn && net.hostConn.open) {
-    try { net.hostConn.send(msg); } catch (_) { /* nada */ }
+  }).catch((e) => console.warn('envío', e));
+}
+
+let recvChain = Promise.resolve();
+function onRaw(_topic, payload) {
+  const key = net.key;
+  recvChain = recvChain.then(async () => {
+    if (net.key !== key) return;
+    let m;
+    try { m = await decryptMsg(payload); } catch (_) { return; } // no es de este tablero
+    handle(m);
+  }).catch((e) => console.warn('recepción', e));
+}
+
+function handle(m) {
+  if (!m || m.f === me.id) return;
+  if (m.t === 'chunk') {
+    let c = net.chunks.get(m.id);
+    if (!c) { c = { n: m.n, parts: [], got: 0 }; net.chunks.set(m.id, c); }
+    if (c.parts[m.i] === undefined) { c.parts[m.i] = m.d; c.got++; }
+    if (c.got === c.n) { net.chunks.delete(m.id); try { handle(JSON.parse(c.parts.join(''))); } catch (_) { /* nada */ } }
+    return;
+  }
+  if (net.role === 'host') {
+    switch (m.t) {
+      case 'hello':
+        net.peers.set(m.f, { user: m.user, last: Date.now() });
+        send({ t: 'init', to: m.f, objects: [...objects.values()], expires: net.expires });
+        broadcastPeers();
+        toast(`${m.user && m.user.name || 'Alguien'} se unió`);
+        break;
+      case 'ping': { const p = net.peers.get(m.f); if (p) p.last = Date.now(); break; }
+      case 'bye': dropPeer(m.f); break;
+      case 'ops': applyRemoteOps(m.ops); break;
+      case 'cursor': showCursor(m); break;
+    }
+  } else if (net.role === 'client') {
+    if (m.f === net.hostId) net.lastHost = Date.now();
+    switch (m.t) {
+      case 'init':
+        if (m.to !== me.id || net.ready) break;
+        net.hostId = m.f;
+        net.lastHost = Date.now();
+        objects.clear();
+        for (const o of m.objects || []) objects.set(o.id, o);
+        for (const ops of net.queue) applyRemoteOps(ops);
+        net.queue = [];
+        net.ready = true;
+        net.expires = m.expires || 0;
+        selection.clear();
+        requestDraw();
+        if (net.onInit) net.onInit(true);
+        break;
+      case 'ops': if (net.ready) applyRemoteOps(m.ops); else net.queue.push(m.ops); break;
+      case 'peers': if (m.f === net.hostId) renderPeople(m.list); break;
+      case 'cursor': showCursor(m); break;
+      case 'end':
+        if (net.ready && m.f === net.hostId) endSession(m.reason === 'expired'
+          ? 'La sesión llegó a su límite de 1 semana. Se cerró y se borró todo el contenido.'
+          : 'El anfitrión finalizó la sesión. Se borró todo el contenido.');
+        break;
+    }
   }
 }
 
 function applyRemoteOps(ops) {
-  for (const { id, o } of ops) {
+  for (const { id, o } of ops || []) {
     if (editing && editing.id === id) continue;
     if (drag && drag.id === id) continue;
     applyLocal(id, o);
@@ -1089,125 +1200,114 @@ function applyRemoteOps(ops) {
   requestDraw();
 }
 
-function onData(msg, conn) {
-  if (!msg || typeof msg !== 'object') return;
-  if (net.role === 'host') {
-    const e = net.conns.get(conn.peer);
-    if (!e) return;
-    e.last = Date.now();
-    if (msg.t === 'hello') {
-      if (msg.key !== accessToken) { // sin el código de acceso no entra
-        try { conn.send({ t: 'denied' }); } catch (_) { /* nada */ }
-        setTimeout(() => dropConn(conn.peer), 300);
-        return;
-      }
-      e.user = msg.user;
-      conn.send({ t: 'init', objects: [...objects.values()], expires: net.expires });
-      broadcastPeers();
-      toast(`${msg.user && msg.user.name || 'Alguien'} se unió`);
-      return;
-    }
-    if (!e.user) return; // aún no validado
-    switch (msg.t) {
-      case 'ops': applyRemoteOps(msg.ops); send(msg, conn); break;
-      case 'cursor': showCursor(msg); send(msg, conn); break;
-    }
-  } else if (net.role === 'client') {
-    net.lastHost = Date.now();
-    switch (msg.t) {
-      case 'init':
-        objects.clear();
-        for (const o of msg.objects || []) objects.set(o.id, o);
-        net.expires = msg.expires || 0;
-        updateExpiry();
-        selection.clear();
-        requestDraw();
-        break;
-      case 'ops': applyRemoteOps(msg.ops); break;
-      case 'peers': renderPeople(msg.list); break;
-      case 'cursor': showCursor(msg); break;
-      case 'denied': endSession('Acceso denegado.'); break;
-      case 'end': endSession(msg.reason === 'expired'
-        ? 'La sesión llegó a su límite de 1 semana. Se cerró y se borró todo el contenido.'
-        : 'El anfitrión finalizó la sesión. Se borró todo el contenido.'); break;
-    }
+function connectBroker(topic, will) {
+  return new Promise((resolve, reject) => {
+    let i = 0;
+    const tryNext = () => {
+      if (i >= BROKERS.length) { reject(new Error('sin servidor')); return; }
+      const url = BROKERS[i++];
+      const c = mqtt.connect(url, {
+        protocolVersion: 5, clean: true, keepalive: 20, connectTimeout: 8000, reconnectPeriod: 2000,
+        clientId: 'pz_' + rid(), will,
+      });
+      let ok = false;
+      const to = setTimeout(() => { if (!ok) { c.end(true); tryNext(); } }, 9000);
+      c.on('error', (e) => console.warn('mqtt', e && e.message));
+      c.once('connect', () => {
+        ok = true;
+        clearTimeout(to);
+        c.subscribe(topic, { qos: 1, nl: true }, (err) => {
+          if (err) { c.end(true); tryNext(); return; }
+          // si se corta y vuelve, se vuelve a suscribir
+          c.on('connect', () => c.subscribe(topic, { qos: 1, nl: true }));
+          resolve(c);
+        });
+      });
+    };
+    tryNext();
+  });
+}
+
+function resetNet() {
+  net.role = null; net.code = null; net.topic = null; net.key = null; net.hostId = null;
+  net.peers = new Map(); net.lastHost = 0; net.expires = 0; net.ready = false; net.queue = [];
+  net.chunks = new Map(); net.onInit = null; net.endBytes = null;
+}
+
+function closeClient(delay = 0) {
+  const c = net.client;
+  net.client = null;
+  if (c) setTimeout(() => { try { c.end(true); } catch (_) { /* nada */ } }, delay);
+}
+
+async function createBoard() {
+  setStatus('wait', 'Creando…');
+  try {
+    const code = Array.from({ length: 6 }, () => ALPH[Math.floor(Math.random() * ALPH.length)]).join('');
+    const room = await deriveRoom(code);
+    resetNet();
+    net.code = code; net.topic = room.topic; net.key = room.key;
+    net.role = 'host';
+    net.expires = Date.now() + SESSION_MAX;
+    net.endBytes = await encryptStr(JSON.stringify({ f: me.id, t: 'end', reason: 'host' }));
+    // "testamento": si la pestaña del anfitrión se cierra o se cae, el servidor avisa a todos
+    const will = { topic: room.topic, payload: net.endBytes, qos: 1, retain: false };
+    net.client = await connectBroker(room.topic, will);
+    net.client.on('message', onRaw);
+    objects.clear();
+    onConnected();
+  } catch (e) {
+    console.warn(e);
+    closeClient(); resetNet();
+    setStatus('err', 'Sin conexión');
+    lobbyMsg('No se pudo crear la pizarra. Revisa tu internet e inténtalo de nuevo.');
   }
 }
 
-function openHost(code) {
-  return new Promise((resolve, reject) => {
-    const p = new Peer(PREFIX + code.toLowerCase(), { debug: 1 });
-    let opened = false;
-    p.on('open', () => { opened = true; resolve(p); });
-    p.on('error', (e) => {
-      if (!opened) { p.destroy(); reject(e); } else console.warn('peer', e.type);
+async function joinBoard(code) {
+  code = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (code.length !== 6) { lobbyMsg('El código del tablero tiene 6 caracteres.'); return; }
+  lobbyMsg('Conectando…', true);
+  setStatus('wait', 'Conectando…');
+  try {
+    const room = await deriveRoom(code);
+    closeClient(); resetNet();
+    net.code = code; net.topic = room.topic; net.key = room.key;
+    net.role = 'client';
+    net.client = await connectBroker(room.topic);
+    net.client.on('message', onRaw);
+    const ok = await new Promise((res) => {
+      net.onInit = res;
+      send({ t: 'hello', user: meInfo() });
+      setTimeout(() => { if (!net.ready) send({ t: 'hello', user: meInfo() }); }, 3000);
+      setTimeout(() => res(false), 8000);
     });
-  });
+    net.onInit = null;
+    if (!ok) {
+      closeClient(); resetNet();
+      setStatus('err', 'No encontrada');
+      lobbyMsg(`No hay ninguna pizarra activa con el código ${code}.`);
+      return;
+    }
+    onConnected();
+  } catch (e) {
+    console.warn(e);
+    closeClient(); resetNet();
+    setStatus('err', 'Sin conexión');
+    lobbyMsg('No se pudo conectar. Revisa tu internet e inténtalo de nuevo.');
+  }
 }
 
-function openClient(code) {
-  return new Promise((resolve, reject) => {
-    const p = new Peer({ debug: 1 });
-    let done = false;
-    const fail = (e) => {
-      if (done) return;
-      done = true; clearTimeout(t); p.destroy(); reject(e || { type: 'unknown' });
-    };
-    const t = setTimeout(() => fail({ type: 'timeout' }), 15000);
-    p.on('error', (e) => { if (!done) fail(e); else console.warn('peer', e.type); });
-    p.on('open', () => {
-      const c = p.connect(PREFIX + code.toLowerCase(), { reliable: true });
-      c.on('open', () => { if (done) return; done = true; clearTimeout(t); resolve({ peer: p, conn: c }); });
-      c.on('error', fail);
-    });
-  });
-}
-
-function setupHost(p, code) {
-  net.role = 'host';
-  net.code = code;
-  net.peer = p;
-  net.hostConn = null;
-  net.conns = new Map();
-  net.expires = Date.now() + SESSION_MAX;
-
-  p.on('connection', (conn) => {
-    conn.on('open', () => net.conns.set(conn.peer, { conn, user: null, last: Date.now() }));
-    conn.on('data', (d) => onData(d, conn));
-    conn.on('close', () => dropConn(conn.peer));
-    conn.on('error', () => dropConn(conn.peer));
-  });
-  p.on('disconnected', () => {
-    setTimeout(() => { if (net.peer === p && !p.destroyed && p.disconnected) { try { p.reconnect(); } catch (_) { /* nada */ } } }, 1500);
-  });
-  onConnected();
-}
-
-function dropConn(id) {
-  const e = net.conns.get(id);
-  if (!e) return;
-  net.conns.delete(id);
-  try { e.conn.close(); } catch (_) { /* nada */ }
-  if (e.user) { removeCursor(e.user.id); toast(`${e.user.name} salió`); }
+function dropPeer(id) {
+  const p = net.peers.get(id);
+  if (!p) return;
+  net.peers.delete(id);
+  if (p.user) { removeCursor(p.user.id); toast(`${p.user.name} salió`); }
   broadcastPeers();
 }
 
-function setupClient({ peer, conn }, code) {
-  net.role = 'client';
-  net.code = code;
-  net.peer = peer;
-  net.hostConn = conn;
-  net.lastHost = Date.now();
-  conn.on('data', (d) => onData(d, conn));
-  conn.on('close', () => {
-    if (net.hostConn === conn) endSession('El anfitrión salió. La sesión terminó y se borró todo el contenido.');
-  });
-  conn.send({ t: 'hello', user: meInfo(), key: accessToken });
-  onConnected();
-}
-
 function broadcastPeers() {
-  const list = [meInfo(), ...[...net.conns.values()].filter((e) => e.user).map((e) => e.user)];
+  const list = [meInfo(), ...[...net.peers.values()].map((p) => p.user).filter(Boolean)];
   renderPeople(list);
   send({ t: 'peers', list });
   const ids = new Set(list.map((u) => u.id));
@@ -1216,20 +1316,22 @@ function broadcastPeers() {
 
 // latido, caducidad de 1 semana y cuenta regresiva
 setInterval(() => {
-  if (!net.role) return;
+  if (!net.role || (net.role === 'client' && !net.ready)) return;
   if (net.expires && Date.now() >= net.expires) {
     if (net.role === 'host') send({ t: 'end', reason: 'expired' });
     endSession('La sesión llegó a su límite de 1 semana. Se cerró y se borró todo el contenido.');
     return;
   }
+  send({ t: 'ping' });
   if (net.role === 'host') {
-    send({ t: 'ping' });
     const now = Date.now();
-    for (const [id, e] of net.conns) if (now - e.last > 15000) dropConn(id);
-  } else {
-    send({ t: 'ping' });
-    if (Date.now() - net.lastHost > 12000) endSession('Se perdió la conexión con el anfitrión. La sesión terminó.');
+    for (const [id, p] of net.peers) if (now - p.last > 15000) dropPeer(id);
+  } else if (Date.now() - net.lastHost > 15000) {
+    endSession('Se perdió la conexión con el anfitrión. La sesión terminó.');
+    return;
   }
+  setStatus(net.client && net.client.connected ? 'ok' : 'wait',
+    net.client && net.client.connected ? (net.role === 'host' ? 'Conectado · anfitrión' : 'Conectado') : 'Reconectando…');
   updateExpiry();
 }, 3000);
 
@@ -1238,8 +1340,8 @@ function endSession(message) {
   if (!net.role) return;
   finishEditSilently();
   drag = null;
-  try { net.peer && net.peer.destroy(); } catch (_) { /* nada */ }
-  net.role = null; net.peer = null; net.hostConn = null; net.conns = new Map(); net.code = null; net.expires = 0;
+  closeClient(400);
+  resetNet();
   objects.clear();
   selection.clear();
   undoStack.length = 0;
@@ -1252,6 +1354,7 @@ function endSession(message) {
   history.replaceState(null, '', location.pathname);
   $('#codeChip').textContent = '------';
   $('#expires').textContent = '';
+  $('#btnEnd').hidden = true;
   setStatus('', 'Desconectado');
   showStep('choice');
   lobbyMsg(message, true);
@@ -1261,43 +1364,6 @@ function finishEditSilently() {
   if (!editing) return;
   editing = null;
   ed.style.display = 'none';
-}
-
-async function createBoard() {
-  setStatus('wait', 'Creando…');
-  for (let i = 0; i < 6; i++) {
-    const code = Array.from({ length: 6 }, () => ALPH[Math.floor(Math.random() * ALPH.length)]).join('');
-    try {
-      const p = await openHost(code);
-      objects.clear();
-      setupHost(p, code);
-      return;
-    } catch (e) {
-      if (e.type !== 'unavailable-id') break;
-    }
-  }
-  setStatus('err', 'Sin conexión');
-  lobbyMsg('No se pudo crear la pizarra. Revisa tu internet e inténtalo de nuevo.');
-}
-
-async function joinBoard(code) {
-  code = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (code.length !== 6) { lobbyMsg('El código del tablero tiene 6 caracteres.'); return; }
-  lobbyMsg('Conectando…', true);
-  setStatus('wait', 'Conectando…');
-  for (let i = 0; i < 3; i++) {
-    try { setupClient(await openClient(code), code); return; }
-    catch (e) {
-      if (e.type === 'peer-unavailable') {
-        setStatus('err', 'No encontrada');
-        lobbyMsg(`No hay ninguna pizarra activa con el código ${code}.`);
-        return;
-      }
-      await sleep(1000);
-    }
-  }
-  setStatus('err', 'Sin conexión');
-  lobbyMsg('No se pudo conectar. Puede que una red o firewall bloquee la conexión.');
 }
 
 function onConnected() {
@@ -1330,8 +1396,11 @@ window.addEventListener('beforeunload', (e) => {
   if (net.role === 'host') { e.preventDefault(); e.returnValue = ''; }
 });
 window.addEventListener('pagehide', () => {
-  if (net.role === 'host') send({ t: 'end', reason: 'host' });
-  try { net.peer && net.peer.destroy(); } catch (_) { /* nada */ }
+  const c = net.client;
+  if (net.role === 'host' && c && c.connected && net.endBytes) {
+    try { c.publish(net.topic, net.endBytes, { qos: 0 }); } catch (_) { /* nada */ }
+  }
+  if (c) { try { c.end(true); } catch (_) { /* nada */ } }
 });
 
 /* -------------------------- cursores remotos -------------------------- */
@@ -1341,7 +1410,7 @@ let lastCursorSend = 0;
 function sendCursor(p) {
   if (!net.role) return;
   const now = Date.now();
-  if (now - lastCursorSend < 50) return;
+  if (now - lastCursorSend < 80) return;
   lastCursorSend = now;
   send({ t: 'cursor', u: me.id, name: me.name, color: me.color, x: r1(p.x), y: r1(p.y) });
 }
@@ -1445,7 +1514,7 @@ async function tryGate() {
     g.classList.remove('shake'); void g.offsetWidth; g.classList.add('shake');
     return;
   }
-  accessToken = token;
+  accessCode = v;
   $('#gateInput').value = '';
   showStep('choice');
   const code = new URLSearchParams(location.search).get('c');
@@ -1454,16 +1523,11 @@ async function tryGate() {
 $('#gateInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') tryGate(); });
 $('#gateInput').addEventListener('input', (e) => { if (e.target.value.length >= 6) tryGate(); });
 
-function ensureName() {
-  if (!me.name) me.name = 'Invitado ' + Math.floor(10 + Math.random() * 90);
-}
-
 $('#btnCreate').onclick = async () => {
-  ensureName();
   lobbyMsg('Creando pizarra…', true);
   await createBoard();
 };
-$('#btnJoin').onclick = () => { ensureName(); joinBoard($('#codeInput').value); };
+$('#btnJoin').onclick = () => { joinBoard($('#codeInput').value); };
 $('#codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btnJoin').click(); });
 $('#codeInput').addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase(); });
 
@@ -1484,7 +1548,8 @@ $('#endConfirm').onclick = () => {
     send({ t: 'end', reason: 'host' });
     setTimeout(() => endSession('Finalizaste la sesión. Se borró todo el contenido.'), 300);
   } else {
-    endSession('Saliste de la pizarra.');
+    send({ t: 'bye' });
+    setTimeout(() => endSession('Saliste de la pizarra.'), 200);
   }
 };
 
@@ -1497,9 +1562,9 @@ function init() {
   setWidth(4);
   setTool('pen');
   updateButtons();
-  if (typeof Peer === 'undefined') {
+  if (typeof mqtt === 'undefined') {
     showStep('choice');
-    lobbyMsg('No se pudo cargar la librería de conexión (PeerJS). Revisa tu internet.');
+    lobbyMsg('No se pudo cargar la librería de conexión (MQTT). Revisa tu internet.');
     return;
   }
   showStep('gate');
