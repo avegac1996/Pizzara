@@ -1241,6 +1241,7 @@ function closeClient(delay = 0) {
 }
 
 async function createBoard() {
+  if (typeof mqtt === 'undefined') { lobbyMsg('No se pudo cargar la librería de conexión. Revisa tu internet y recarga la página.'); return; }
   setStatus('wait', 'Creando…');
   try {
     const code = Array.from({ length: 6 }, () => ALPH[Math.floor(Math.random() * ALPH.length)]).join('');
@@ -1265,6 +1266,7 @@ async function createBoard() {
 }
 
 async function joinBoard(code) {
+  if (typeof mqtt === 'undefined') { lobbyMsg('No se pudo cargar la librería de conexión. Revisa tu internet y recarga la página.'); return; }
   code = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (code.length !== 6) { lobbyMsg('El código del tablero tiene 6 caracteres.'); return; }
   lobbyMsg('Conectando…', true);
@@ -1562,11 +1564,6 @@ function init() {
   setWidth(4);
   setTool('pen');
   updateButtons();
-  if (typeof mqtt === 'undefined') {
-    showStep('choice');
-    lobbyMsg('No se pudo cargar la librería de conexión (MQTT). Revisa tu internet.');
-    return;
-  }
   showStep('gate');
 }
 init();
