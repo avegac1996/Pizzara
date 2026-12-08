@@ -289,7 +289,7 @@ function drawFileCard(c, o) {
   const ready = blobs.has(o.bid);
   let state = `${fmtSize(o.size)} · doble clic para descargar`;
   if (!ready) {
-    const rx = [...net.chunks.values()].find((c) => c.b === o.bid);
+    const rx = net.rx.get(o.bid);
     state = `${fmtSize(o.size)} · recibiendo… ${rx ? Math.round(rx.got / rx.n * 100) + '%' : ''}`;
   } else if (net.upProgress.has(o.bid)) {
     state = `${fmtSize(o.size)} · enviando… ${Math.round(net.upProgress.get(o.bid) * 100)}%`;
@@ -1193,7 +1193,8 @@ const net = {
   syncWait: false,
   sending: new Set(),    // archivos que se están enviando
   upProgress: new Map(), // bid -> avance del envío (0..1)
-  rxSeen: new Map(),     // bid -> última vez que llegó un trozo     // se pulsó 🔄 y se espera la respuesta del anfitrión
+  rxSeen: new Map(),     // bid -> última vez que llegó un trozo
+  rx: new Map(),         // bid -> { n, parts, got }: archivos a medio recibir
   endBytes: null,      // aviso de "fin" ya cifrado, para enviarlo al cerrar la pestaña
 };
 
@@ -1219,18 +1220,18 @@ async function decryptMsg(buf) {
 }
 
 // Dos colas de envío: una rápida (trazos, cursores, avisos) y otra para lo pesado (archivos y la
-// pizarra completa). Lo pesado va en trozos, esperando la confirmación del servidor antes de mandar
-// el siguiente: los servidores públicos cortan la conexión si se les envía mucho de golpe.
+// pizarra completa). Lo pesado va en trozos con pocos trozos "en vuelo" a la vez, esperando la
+// confirmación del servidor: los servidores públicos cortan la conexión si se les envía todo de golpe.
 let sendChain = Promise.resolve();
 let bulkChain = Promise.resolve();
-const BULK = new Set(['blob', 'init']);
+const WINDOW = 4; // trozos enviados a la vez sin esperar confirmación
 
 function send(msg) {
   const c = net.client, key = net.key, topic = net.topic;
   if (!c || !key) return Promise.resolve();
   msg.f = me.id;
   const s = JSON.stringify(msg);
-  if (!BULK.has(msg.t) && s.length <= CHUNK) {
+  if (msg.t !== 'init' && s.length <= CHUNK) {
     const qos = msg.t === 'cursor' || msg.t === 'ping' ? 0 : 1;
     sendChain = sendChain.then(async () => {
       const b = await encryptStr(s, key);
@@ -1239,45 +1240,64 @@ function send(msg) {
     return sendChain;
   }
   const n = Math.ceil(s.length / CHUNK), id = rid();
-  const bid = msg.t === 'blob' ? msg.bid : null;
-  bulkChain = bulkChain.then(async () => {
-    for (let i = 0; i < n; i++) {
-      if (net.client !== c) return; // la sesión terminó
-      const part = n === 1 ? s : JSON.stringify({ f: me.id, t: 'chunk', id, i, n, b: bid, d: s.slice(i * CHUNK, (i + 1) * CHUNK) });
-      const b = await encryptStr(part, key);
-      // si se cortó la conexión, espera a que vuelva (hasta 60 s) en vez de perder el trozo
-      for (let w = 0; !c.connected && w < 120; w++) await sleep(500);
-      if (!c.connected || net.client !== c) return;
-      await new Promise((res) => {
-        const t = setTimeout(res, 15000);
-        c.publish(topic, b, { qos: 1 }, () => { clearTimeout(t); res(); });
-      });
-      if (bid) { net.upProgress.set(bid, (i + 1) / n); requestDraw(); }
-      if (n > 1) await sleep(25);
-    }
-  }).catch((e) => console.warn('envío', e)).finally(() => { if (bid) { net.upProgress.delete(bid); net.sending.delete(bid); requestDraw(); } });
+  const parts = n === 1 ? [s] : Array.from({ length: n }, (_, i) => JSON.stringify({ f: me.id, t: 'chunk', id, i, n, d: s.slice(i * CHUNK, (i + 1) * CHUNK) }));
+  bulkChain = bulkChain.then(() => pump(c, key, topic, parts)).catch((e) => console.warn('envío', e));
   return bulkChain;
 }
 
-// Envía un archivo (una sola vez a la vez por archivo).
-function sendBlob(bid) {
-  if (!blobs.has(bid) || net.sending.has(bid)) return;
-  net.sending.add(bid);
-  net.upProgress.set(bid, 0);
-  send({ t: 'blob', bid, d: blobs.get(bid) });
+// Publica una lista de trozos con control de flujo. onEach(k) se llama al confirmarse cada uno.
+async function pump(c, key, topic, parts, onEach) {
+  const publishOne = async (p, k) => {
+    const b = await encryptStr(p, key);
+    // si se cortó la conexión, espera a que vuelva (hasta 60 s)
+    for (let w = 0; !c.connected && w < 120; w++) await sleep(500);
+    if (!c.connected || net.client !== c) throw new Error('sin conexión');
+    await new Promise((res) => {
+      const t = setTimeout(res, 15000);
+      c.publish(topic, b, { qos: 1 }, () => { clearTimeout(t); res(); });
+    });
+    if (onEach) onEach(k);
+  };
+  for (let k = 0; k < parts.length; k += WINDOW) {
+    if (net.client !== c) return; // la sesión terminó
+    await Promise.all(parts.slice(k, k + WINDOW).map((p, j) => publishOne(p, k + j)));
+  }
 }
 
-// Pide los archivos que faltan (por ejemplo, si se perdió algún trozo o si recién te uniste).
+// Envía un archivo, o solo los trozos indicados en "only" (los que a alguien le faltan).
+function sendBlob(bid, only) {
+  const d = blobs.get(bid);
+  if (!d || net.sending.has(bid) || !net.client) return;
+  const n = Math.ceil(d.length / CHUNK);
+  const idx = Array.isArray(only) && only.length ? [...new Set(only)].filter((i) => i >= 0 && i < n) : [...Array(n).keys()];
+  if (!idx.length) return;
+  const c = net.client, key = net.key, topic = net.topic;
+  const parts = idx.map((i) => JSON.stringify({ f: me.id, t: 'bchunk', bid, i, n, d: d.slice(i * CHUNK, (i + 1) * CHUNK) }));
+  net.sending.add(bid);
+  net.upProgress.set(bid, 0);
+  let done = 0;
+  bulkChain = bulkChain
+    .then(() => pump(c, key, topic, parts, () => { net.upProgress.set(bid, ++done / parts.length); requestDraw(); }))
+    .catch((e) => console.warn('envío archivo', e))
+    .finally(() => { net.sending.delete(bid); net.upProgress.delete(bid); requestDraw(); });
+}
+
+// Pide lo que falta: archivos enteros (si recién te uniste) o solo los trozos perdidos.
 let lastNeed = 0;
 function requestMissing() {
   if (!net.role || (net.role === 'client' && !net.ready)) return;
   const now = Date.now();
-  if (now - lastNeed < 6000) return;
-  const missing = [...new Set([...objects.values()].filter((o) => o.type === 'file' && !blobs.has(o.bid)).map((o) => o.bid))]
-    .filter((b) => !(net.rxSeen.get(b) > now - 10000)); // no pedir lo que se está recibiendo ahora
-  if (!missing.length) return;
+  if (now - lastNeed < 4000) return;
+  const items = [];
+  for (const b of new Set([...objects.values()].filter((o) => o.type === 'file' && !blobs.has(o.bid)).map((o) => o.bid))) {
+    if (net.rxSeen.get(b) > now - 5000) continue; // está llegando: no interrumpir
+    const r = net.rx.get(b);
+    const miss = r ? [...Array(r.n).keys()].filter((i) => r.parts[i] === undefined) : null;
+    items.push({ bid: b, miss: miss && miss.length > 400 ? null : miss });
+  }
+  if (!items.length) return;
   lastNeed = now;
-  send({ t: 'need', bids: missing });
+  send({ t: 'need', items });
 }
 
 let recvChain = Promise.resolve();
@@ -1295,30 +1315,30 @@ function handle(m) {
   if (!m || m.f === me.id) return;
   if (m.t === 'chunk') {
     let c = net.chunks.get(m.id);
-    if (!c) { c = { n: m.n, parts: [], got: 0, b: m.b || null }; net.chunks.set(m.id, c); }
+    if (!c) { c = { n: m.n, parts: [], got: 0 }; net.chunks.set(m.id, c); }
     if (c.parts[m.i] === undefined) { c.parts[m.i] = m.d; c.got++; }
-    if (c.b) {
-      if (blobs.has(c.b)) { net.chunks.delete(m.id); return; } // ya lo tenemos
-      net.rxSeen.set(c.b, Date.now());
-      requestDraw();
-    }
     if (c.got === c.n) { net.chunks.delete(m.id); try { handle(JSON.parse(c.parts.join(''))); } catch (_) { /* nada */ } }
     return;
   }
-  if (m.t === 'blob') {
-    if (m.bid && typeof m.d === 'string') {
-      blobs.set(m.bid, m.d);
-      for (const [id, c] of net.chunks) if (c.b === m.bid) net.chunks.delete(id);
-      requestDraw();
-    }
+  if (m.t === 'bchunk') {
+    // trozo de archivo: los reenvíos se suman a lo ya recibido
+    if (!m.bid || blobs.has(m.bid) || typeof m.d !== 'string') return;
+    let r = net.rx.get(m.bid);
+    if (!r || r.n !== m.n) { r = { n: m.n, parts: [], got: 0 }; net.rx.set(m.bid, r); }
+    if (r.parts[m.i] === undefined) { r.parts[m.i] = m.d; r.got++; }
+    net.rxSeen.set(m.bid, Date.now());
+    if (r.got === r.n) { blobs.set(m.bid, r.parts.join('')); net.rx.delete(m.bid); }
+    requestDraw();
     return;
   }
   if (m.t === 'need') {
-    // responde el anfitrión; si no lo tiene, quien lo subió
-    for (const b of m.bids || []) {
-      if (!blobs.has(b)) continue;
-      const mine = [...objects.values()].some((o) => o.bid === b && o.by === me.id);
-      if (net.role === 'host' || mine) sendBlob(b);
+    // responde quien subió el archivo; si ya no está, el anfitrión
+    for (const it of m.items || []) {
+      if (!it || !blobs.has(it.bid)) continue;
+      const o = [...objects.values()].find((x) => x.bid === it.bid);
+      const uploader = o && o.by;
+      const uploaderHere = uploader && (uploader === net.hostId || net.peers.has(uploader));
+      if (uploader === me.id || (net.role === 'host' && !uploaderHere)) sendBlob(it.bid, it.miss);
     }
     return;
   }
@@ -1470,7 +1490,7 @@ function connectBroker(topic, will) {
 function resetNet() {
   net.role = null; net.code = null; net.topic = null; net.key = null; net.hostId = null;
   net.peers = new Map(); net.lastHost = 0; net.expires = 0; net.ready = false; net.queue = []; net.syncWait = false;
-  net.sending = new Set(); net.upProgress = new Map(); net.rxSeen = new Map();
+  net.sending = new Set(); net.upProgress = new Map(); net.rxSeen = new Map(); net.rx = new Map();
   net.chunks = new Map(); net.onInit = null; net.endBytes = null;
 }
 

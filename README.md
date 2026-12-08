@@ -47,7 +47,7 @@ También puedes arrastrar imágenes desde el explorador de archivos y cambiar el
 
 ## Archivos y descargas
 
-- **Subir archivos:** arrastra cualquier archivo (PDF, Word, Excel, ZIP, etc.) a la pizarra, usa el botón 📎 o pégalo con Ctrl+V. Aparece como una tarjeta y les llega a todos los conectados; la tarjeta muestra el avance ("enviando… 40%" / "recibiendo… 40%"). Máximo 10 MB por archivo; uno de 10 MB tarda alrededor de un minuto. Si se pierde algún trozo, el archivo se vuelve a pedir solo.
+- **Subir archivos:** arrastra cualquier archivo (PDF, Word, Excel, ZIP, etc.) a la pizarra, usa el botón 📎 o pégalo con Ctrl+V. Aparece como una tarjeta y les llega a todos los conectados; la tarjeta muestra el avance ("enviando… 40%" / "recibiendo… 40%"). Máximo 10 MB por archivo; uno de 3 MB tarda unos 15 a 30 segundos según la red. Si se pierde algún trozo, se vuelven a pedir solo los que faltan.
 - **Descargar un archivo o una imagen:** doble clic sobre él, o selecciónalo y pulsa 💾.
 - **Descargar la pizarra:** 💾 sin nada seleccionado guarda toda la pizarra como PNG; con varios elementos seleccionados, guarda solo esos.
 - Los archivos son temporales como todo lo demás: al cerrarse la sesión se borran de todas las PCs.
