@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>Pizarra colaborativa</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🖍️</text></svg>" />
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+  <canvas id="board"></canvas>
+  <div id="cursors"></div>
+  <textarea id="textEditor" spellcheck="false"></textarea>
+
+  <!-- Barra superior -->
+  <header class="topbar panel">
+    <span class="brand">🖍️ Pizarra</span>
+    <span class="sep"></span>
+    <span class="label">Código</span>
+    <span id="codeChip" class="code" title="Clic para copiar el código">------</span>
+    <button id="btnCopyLink" class="btn" title="Copiar enlace para compartir">🔗 Copiar enlace</button>
+    <span class="sep"></span>
+    <span id="status" class="status"><i class="dot"></i><span>Desconectado</span></span>
+    <span id="people" class="people" title="Personas conectadas"></span>
+  </header>
+
+  <!-- Herramientas -->
+  <nav class="toolbar panel" id="toolbar">
+    <button class="tool" data-tool="select" title="Seleccionar / mover (V)">🖱️</button>
+    <button class="tool" data-tool="hand" title="Mover el lienzo (H o barra espaciadora)">✋</button>
+    <button class="tool active" data-tool="pen" title="Lápiz (P)">✏️</button>
+    <button class="tool" data-tool="marker" title="Resaltador (M)">🖍️</button>
+    <button class="tool" data-tool="line" title="Línea (L)">╱</button>
+    <button class="tool" data-tool="arrow" title="Flecha (A)">➜</button>
+    <button class="tool" data-tool="rect" title="Rectángulo (R)">▭</button>
+    <button class="tool" data-tool="ellipse" title="Elipse (O)">◯</button>
+    <button class="tool" data-tool="text" title="Texto (T)">T</button>
+    <button class="tool" data-tool="eraser" title="Borrador (E)">🧽</button>
+    <span class="sep v"></span>
+    <button class="tool" id="btnImage" title="Insertar imagen">🖼️</button>
+    <button class="tool" id="btnUndo" title="Deshacer (Ctrl+Z)">↶</button>
+    <button class="tool" id="btnRedo" title="Rehacer (Ctrl+Y)">↷</button>
+    <button class="tool" id="btnDelete" title="Borrar selección (Supr)">🗑️</button>
+    <button class="tool" id="btnClear" title="Limpiar toda la pizarra">🧹</button>
+    <button class="tool" id="btnExport" title="Descargar como PNG">💾</button>
+  </nav>
+
+  <!-- Estilo -->
+  <aside class="stylebar panel" id="stylebar">
+    <div class="swatches" id="swatches"></div>
+    <input type="color" id="colorPicker" value="#1e1e1e" title="Otro color" />
+    <span class="sep"></span>
+    <div class="widths" id="widths"></div>
+    <span class="sep"></span>
+    <label class="fill" title="Relleno para rectángulo y elipse"><input type="checkbox" id="fillToggle" /> Relleno</label>
+  </aside>
+
+  <!-- Zoom -->
+  <div class="zoombar panel">
+    <button class="btn" id="zoomOut" title="Alejar">−</button>
+    <button class="btn" id="zoomReset" title="Restablecer zoom">100%</button>
+    <button class="btn" id="zoomIn" title="Acercar">+</button>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <input type="file" id="fileInput" accept="image/*" hidden />
+
+  <!-- Pantalla de inicio -->
+  <div id="lobby" class="overlay">
+    <div class="card">
+      <h1>🖍️ Pizarra colaborativa</h1>
+      <p class="muted">Dibuja, escribe, pega imágenes y edita en tiempo real con otras personas.</p>
+      <label class="field">Tu nombre
+        <input id="nameInput" maxlength="20" placeholder="Ej. Ana" />
+      </label>
+      <button id="btnCreate" class="btn primary big">✨ Crear pizarra nueva</button>
+      <div class="or"><span>o únete con un código</span></div>
+      <div class="join">
+        <input id="codeInput" maxlength="6" placeholder="CÓDIGO" autocomplete="off" />
+        <button id="btnJoin" class="btn big">Unirse</button>
+      </div>
+      <p id="lobbyMsg" class="msg"></p>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

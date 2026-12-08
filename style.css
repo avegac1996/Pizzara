@@ -1,0 +1,121 @@
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; height: 100%; overflow: hidden;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: #f7f7f5; color: #1e1e1e;
+  -webkit-user-select: none; user-select: none;
+}
+#board { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
+
+.panel {
+  position: fixed; z-index: 10; display: flex; align-items: center; gap: 6px;
+  background: #fff; border: 1px solid #e3e3e0; border-radius: 12px;
+  box-shadow: 0 2px 10px rgba(0,0,0,.07); padding: 6px;
+}
+.sep { width: 1px; align-self: stretch; background: #e3e3e0; margin: 2px 4px; }
+
+.topbar { top: 12px; left: 12px; padding: 6px 10px; font-size: 14px; flex-wrap: wrap; max-width: calc(100vw - 24px); }
+.brand { font-weight: 700; }
+.label { color: #777; font-size: 12px; }
+.code {
+  font-family: ui-monospace, Consolas, monospace; font-weight: 700; font-size: 16px; letter-spacing: 2px;
+  background: #fff4c2; padding: 3px 8px; border-radius: 6px; cursor: pointer;
+}
+.status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #555; }
+.status .dot { width: 9px; height: 9px; border-radius: 50%; background: #bbb; display: inline-block; }
+.status.ok .dot { background: #22a559; }
+.status.wait .dot { background: #f0a500; animation: blink 1s infinite; }
+.status.err .dot { background: #e5484d; }
+@keyframes blink { 50% { opacity: .3; } }
+.people { display: inline-flex; }
+.people .av {
+  width: 26px; height: 26px; border-radius: 50%; color: #fff; font-size: 12px; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center; border: 2px solid #fff; margin-left: -6px;
+}
+.people .av:first-child { margin-left: 0; }
+
+.toolbar { top: 64px; left: 12px; flex-direction: column; max-height: calc(100vh - 140px); overflow-y: auto; }
+.toolbar .sep.v { width: auto; height: 1px; align-self: stretch; margin: 4px 2px; }
+.tool {
+  width: 40px; height: 40px; border: 0; border-radius: 8px; background: transparent; cursor: pointer;
+  font-size: 18px; display: flex; align-items: center; justify-content: center; color: #1e1e1e;
+}
+.tool:hover { background: #f0f0ee; }
+.tool.active { background: #ffe58a; }
+.tool:disabled { opacity: .35; cursor: default; }
+
+.stylebar { bottom: 12px; left: 50%; transform: translateX(-50%); flex-wrap: wrap; justify-content: center; max-width: calc(100vw - 24px); }
+.swatches, .widths { display: flex; gap: 4px; }
+.sw { width: 24px; height: 24px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px #ccc; cursor: pointer; }
+.sw.active { box-shadow: 0 0 0 2px #1e1e1e; }
+#colorPicker { width: 30px; height: 30px; border: 0; padding: 0; background: none; cursor: pointer; }
+.wd { width: 32px; height: 32px; border-radius: 8px; border: 0; background: transparent; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.wd:hover { background: #f0f0ee; }
+.wd.active { background: #ffe58a; }
+.wd i { display: block; background: #1e1e1e; border-radius: 50%; }
+.fill { font-size: 13px; display: flex; align-items: center; gap: 4px; cursor: pointer; padding: 0 4px; }
+
+.zoombar { bottom: 12px; right: 12px; gap: 2px; }
+
+.btn {
+  border: 1px solid #dcdcd8; background: #fff; border-radius: 8px; padding: 5px 10px; cursor: pointer;
+  font-size: 14px; color: #1e1e1e;
+}
+.btn:hover { background: #f4f4f2; }
+.btn.primary { background: #1e1e1e; color: #fff; border-color: #1e1e1e; }
+.btn.primary:hover { background: #333; }
+.btn.big { padding: 11px 16px; font-size: 16px; border-radius: 10px; }
+
+#cursors { position: fixed; inset: 0; pointer-events: none; z-index: 5; overflow: hidden; }
+.rcursor { position: absolute; left: 0; top: 0; transition: transform .08s linear; }
+.rcursor svg { display: block; }
+.rcursor span {
+  position: absolute; left: 14px; top: 16px; font-size: 12px; color: #fff; padding: 2px 6px;
+  border-radius: 6px; white-space: nowrap;
+}
+
+#textEditor {
+  position: fixed; z-index: 20; display: none; resize: none; overflow: hidden;
+  border: 1px dashed #4a8cff; background: rgba(255,255,255,.85); outline: none; padding: 0; margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; line-height: 1.25; white-space: pre;
+  -webkit-user-select: text; user-select: text; min-width: 40px;
+}
+
+.toast {
+  position: fixed; top: 64px; left: 50%; transform: translateX(-50%) translateY(-10px); z-index: 50;
+  background: #1e1e1e; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 14px;
+  opacity: 0; pointer-events: none; transition: all .2s;
+}
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+.overlay {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
+  background: rgba(247,247,245,.92); backdrop-filter: blur(3px); padding: 16px;
+}
+.overlay.hidden { display: none; }
+.card {
+  background: #fff; border: 1px solid #e3e3e0; border-radius: 16px; box-shadow: 0 10px 40px rgba(0,0,0,.1);
+  padding: 28px; width: 100%; max-width: 400px; display: flex; flex-direction: column; gap: 14px;
+}
+.card h1 { margin: 0; font-size: 24px; }
+.muted { margin: 0; color: #666; font-size: 14px; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #555; }
+.card input {
+  border: 1px solid #dcdcd8; border-radius: 10px; padding: 11px 12px; font-size: 16px; outline: none;
+  -webkit-user-select: text; user-select: text;
+}
+.card input:focus { border-color: #1e1e1e; }
+.or { text-align: center; color: #999; font-size: 13px; position: relative; }
+.or::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 1px solid #eee; }
+.or span { background: #fff; padding: 0 8px; position: relative; }
+.join { display: flex; gap: 8px; }
+.join input { flex: 1; text-transform: uppercase; letter-spacing: 3px; font-family: ui-monospace, Consolas, monospace; font-weight: 700; min-width: 0; }
+.msg { margin: 0; font-size: 14px; color: #c0392b; min-height: 1em; }
+.msg button { margin-top: 8px; }
+
+@media (max-width: 640px) {
+  .toolbar { top: auto; bottom: 70px; left: 50%; transform: translateX(-50%); flex-direction: row; overflow-x: auto; max-width: calc(100vw - 24px); }
+  .toolbar .sep.v { width: 1px; height: auto; }
+  .tool { flex: 0 0 auto; width: 36px; height: 36px; }
+  .zoombar { display: none; }
+}

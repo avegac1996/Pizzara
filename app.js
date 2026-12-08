@@ -1,0 +1,1462 @@
+'use strict';
+/* =========================================================================
+   Pizarra colaborativa
+   - Todo corre en el navegador (sirve en GitHub Pages).
+   - La conexión entre PCs es P2P con WebRTC usando PeerJS.
+   - Quien crea la pizarra es el "anfitrión": su código es el ID de la sesión.
+     Los demás se conectan a él con ese código; él reenvía los cambios a todos.
+   - Si el anfitrión se va, otro participante toma su lugar con el mismo código.
+   ========================================================================= */
+
+const PREFIX = 'pizarra-colab-v1-';
+const ALPH = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const COLORS = ['#1e1e1e', '#e03131', '#2f9e44', '#1971c2', '#f08c00', '#9c36b5', '#ffffff'];
+const WIDTHS = [2, 4, 8, 16];
+const TEXT_SIZES = { 2: 18, 4: 24, 8: 36, 16: 56 };
+const USER_COLORS = ['#e03131', '#2f9e44', '#1971c2', '#f08c00', '#9c36b5', '#0c8599', '#c2255c', '#5f3dc4'];
+const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+const LINE_H = 1.25;
+
+const $ = (s) => document.querySelector(s);
+const rid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const newZ = () => Date.now() + Math.random();
+
+/* ------------------------------ estado ------------------------------ */
+const objects = new Map(); // id -> objeto
+const view = { x: 0, y: 0, s: 1 };
+let tool = 'pen', color = COLORS[0], width = 4, fill = false;
+let selection = new Set();
+let drag = null;          // acción en curso con el puntero
+let editing = null;       // edición de texto en curso
+let spaceDown = false;
+let mouseWorld = { x: 0, y: 0 };
+const undoStack = [], redoStack = [];
+
+const me = {
+  id: rid(),
+  name: localStorage.getItem('pz:name') || '',
+  color: USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)],
+};
+const meInfo = () => ({ id: me.id, name: me.name, color: me.color });
+
+/* ------------------------------ lienzo ------------------------------ */
+const cv = $('#board');
+const ctx = cv.getContext('2d');
+const mctx = document.createElement('canvas').getContext('2d');
+let dpr = 1;
+
+function resize() {
+  dpr = window.devicePixelRatio || 1;
+  cv.width = Math.round(innerWidth * dpr);
+  cv.height = Math.round(innerHeight * dpr);
+  requestDraw();
+}
+window.addEventListener('resize', resize);
+
+const toWorld = (sx, sy) => ({ x: sx / view.s + view.x, y: sy / view.s + view.y });
+const toScreen = (wx, wy) => ({ x: (wx - view.x) * view.s, y: (wy - view.y) * view.s });
+
+function zoomAt(sx, sy, ns) {
+  const w = toWorld(sx, sy);
+  view.s = clamp(ns, 0.1, 8);
+  view.x = w.x - sx / view.s;
+  view.y = w.y - sy / view.s;
+  $('#zoomReset').textContent = Math.round(view.s * 100) + '%';
+  if (editing) placeEditor();
+  requestDraw();
+}
+
+const imgCache = new Map();
+function getImg(src) {
+  let im = imgCache.get(src);
+  if (!im) {
+    im = new Image();
+    im.onload = requestDraw;
+    im.src = src;
+    imgCache.set(src, im);
+  }
+  return im.complete && im.naturalWidth ? im : null;
+}
+
+/* --------------------------- geometría --------------------------- */
+function textBox(o) {
+  mctx.font = `${o.size}px ${FONT}`;
+  const lines = (o.text || '').split('\n');
+  let w = 0;
+  for (const l of lines) w = Math.max(w, mctx.measureText(l).width);
+  return { x: o.x, y: o.y, w: Math.max(w, o.size * 0.5), h: lines.length * o.size * LINE_H };
+}
+
+function bbox(o) {
+  switch (o.type) {
+    case 'path': {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const [x, y] of o.pts) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+      const h = o.w / 2;
+      return { x: x0 - h, y: y0 - h, w: x1 - x0 + o.w, h: y1 - y0 + o.w };
+    }
+    case 'line': case 'arrow': {
+      const x = Math.min(o.x1, o.x2), y = Math.min(o.y1, o.y2);
+      return { x, y, w: Math.abs(o.x2 - o.x1), h: Math.abs(o.y2 - o.y1) };
+    }
+    case 'text': return textBox(o);
+    default: return normRect(o);
+  }
+}
+
+function normRect(o) {
+  return { x: Math.min(o.x, o.x + o.w), y: Math.min(o.y, o.y + o.h), w: Math.abs(o.w), h: Math.abs(o.h) };
+}
+
+function unionBox(list) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const o of list) {
+    const b = bbox(o);
+    x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y);
+    x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h);
+  }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+function distSeg(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const l = dx * dx + dy * dy;
+  let t = l ? ((px - ax) * dx + (py - ay) * dy) / l : 0;
+  t = clamp(t, 0, 1);
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+const inBox = (p, b, tol) => p.x >= b.x - tol && p.x <= b.x + b.w + tol && p.y >= b.y - tol && p.y <= b.y + b.h + tol;
+
+function hitStroke(o, p, tol) {
+  if (o.type === 'path') {
+    const t = o.w / 2 + tol;
+    if (o.pts.length === 1) return Math.hypot(p.x - o.pts[0][0], p.y - o.pts[0][1]) <= t;
+    for (let i = 1; i < o.pts.length; i++) {
+      if (distSeg(p.x, p.y, o.pts[i - 1][0], o.pts[i - 1][1], o.pts[i][0], o.pts[i][1]) <= t) return true;
+    }
+    return false;
+  }
+  if (o.type === 'line' || o.type === 'arrow') return distSeg(p.x, p.y, o.x1, o.y1, o.x2, o.y2) <= o.w / 2 + tol;
+  return null;
+}
+
+// Para seleccionar: trazos por cercanía, el resto por su caja.
+function hitSelect(o, p) {
+  const tol = 6 / view.s;
+  const h = hitStroke(o, p, tol);
+  return h === null ? inBox(p, bbox(o), tol) : h;
+}
+
+// Para el borrador: más preciso (rectángulos/elipses sin relleno solo por el borde).
+function hitErase(o, p) {
+  const tol = 8 / view.s;
+  const h = hitStroke(o, p, tol);
+  if (h !== null) return h;
+  const b = bbox(o);
+  if (!inBox(p, b, tol)) return false;
+  if (o.type === 'rect' && !o.fill) {
+    return p.x < b.x + tol || p.x > b.x + b.w - tol || p.y < b.y + tol || p.y > b.y + b.h - tol;
+  }
+  if (o.type === 'ellipse' && !o.fill) {
+    const rx = b.w / 2, ry = b.h / 2;
+    if (rx < tol || ry < tol) return true;
+    const d = Math.hypot((p.x - b.x - rx) / rx, (p.y - b.y - ry) / ry);
+    return Math.abs(d - 1) * Math.min(rx, ry) <= tol;
+  }
+  return true;
+}
+
+function moveObj(o, dx, dy) {
+  switch (o.type) {
+    case 'path': return { ...o, pts: o.pts.map(([x, y]) => [x + dx, y + dy]) };
+    case 'line': case 'arrow': return { ...o, x1: o.x1 + dx, y1: o.y1 + dy, x2: o.x2 + dx, y2: o.y2 + dy };
+    default: return { ...o, x: o.x + dx, y: o.y + dy };
+  }
+}
+
+function scaleObj(o, bb, nb) {
+  const sx = bb.w ? nb.w / bb.w : 1, sy = bb.h ? nb.h / bb.h : 1;
+  const fx = (x) => nb.x + (x - bb.x) * sx, fy = (y) => nb.y + (y - bb.y) * sy;
+  switch (o.type) {
+    case 'path': return { ...o, pts: o.pts.map(([x, y]) => [fx(x), fy(y)]) };
+    case 'line': case 'arrow': return { ...o, x1: fx(o.x1), y1: fy(o.y1), x2: fx(o.x2), y2: fy(o.y2) };
+    case 'text': return { ...o, x: fx(o.x), y: fy(o.y), size: Math.max(6, o.size * sy) };
+    default: return { ...o, x: fx(o.x), y: fy(o.y), w: o.w * sx, h: o.h * sy };
+  }
+}
+
+const sorted = () => [...objects.values()].sort((a, b) => a.z - b.z);
+
+function topHit(p) {
+  const list = sorted();
+  for (let i = list.length - 1; i >= 0; i--) if (hitSelect(list[i], p)) return list[i];
+  return null;
+}
+
+/* ---------------------------- dibujo ---------------------------- */
+let drawQueued = false;
+function requestDraw() {
+  if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); }
+}
+
+function drawObj(c, o) {
+  c.save();
+  c.strokeStyle = c.fillStyle = o.color;
+  c.lineWidth = (o.type === 'rect' || o.type === 'ellipse' ? o.sw : o.w) || 2;
+  c.lineCap = 'round';
+  c.lineJoin = 'round';
+  switch (o.type) {
+    case 'path': {
+      c.globalAlpha = o.a || 1;
+      const p = o.pts;
+      if (p.length === 1) {
+        c.beginPath(); c.arc(p[0][0], p[0][1], o.w / 2, 0, Math.PI * 2); c.fill();
+        break;
+      }
+      c.beginPath();
+      c.moveTo(p[0][0], p[0][1]);
+      for (let i = 1; i < p.length - 1; i++) {
+        const mx = (p[i][0] + p[i + 1][0]) / 2, my = (p[i][1] + p[i + 1][1]) / 2;
+        c.quadraticCurveTo(p[i][0], p[i][1], mx, my);
+      }
+      c.lineTo(p[p.length - 1][0], p[p.length - 1][1]);
+      c.stroke();
+      break;
+    }
+    case 'line': case 'arrow': {
+      c.beginPath(); c.moveTo(o.x1, o.y1); c.lineTo(o.x2, o.y2); c.stroke();
+      if (o.type === 'arrow') {
+        const a = Math.atan2(o.y2 - o.y1, o.x2 - o.x1), L = Math.max(12, o.w * 3.5);
+        c.beginPath();
+        c.moveTo(o.x2 - L * Math.cos(a - 0.45), o.y2 - L * Math.sin(a - 0.45));
+        c.lineTo(o.x2, o.y2);
+        c.lineTo(o.x2 - L * Math.cos(a + 0.45), o.y2 - L * Math.sin(a + 0.45));
+        c.stroke();
+      }
+      break;
+    }
+    case 'rect': case 'ellipse': {
+      const b = normRect(o);
+      c.beginPath();
+      if (o.type === 'rect') c.rect(b.x, b.y, b.w, b.h);
+      else c.ellipse(b.x + b.w / 2, b.y + b.h / 2, b.w / 2, b.h / 2, 0, 0, Math.PI * 2);
+      if (o.fill) { c.globalAlpha = 0.25; c.fill(); c.globalAlpha = 1; }
+      c.stroke();
+      break;
+    }
+    case 'text': {
+      c.font = `${o.size}px ${FONT}`;
+      c.textBaseline = 'top';
+      const lines = (o.text || '').split('\n');
+      lines.forEach((l, i) => c.fillText(l, o.x, o.y + i * o.size * LINE_H + o.size * (LINE_H - 1) / 2));
+      break;
+    }
+    case 'image': {
+      const im = getImg(o.src);
+      const b = normRect(o);
+      if (im) c.drawImage(im, b.x, b.y, b.w, b.h);
+      else { c.fillStyle = '#eee'; c.fillRect(b.x, b.y, b.w, b.h); }
+      break;
+    }
+  }
+  c.restore();
+}
+
+function draw() {
+  drawQueued = false;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#f7f7f5';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+
+  // cuadrícula de puntos
+  const g = 24 * view.s * dpr;
+  if (g >= 10) {
+    ctx.fillStyle = '#d6d6d2';
+    const ox = ((-view.x * view.s * dpr) % g + g) % g, oy = ((-view.y * view.s * dpr) % g + g) % g;
+    const r = Math.max(1, dpr);
+    for (let x = ox; x < cv.width; x += g) for (let y = oy; y < cv.height; y += g) ctx.fillRect(x, y, r, r);
+  }
+
+  ctx.setTransform(dpr * view.s, 0, 0, dpr * view.s, -view.x * view.s * dpr, -view.y * view.s * dpr);
+  for (const o of sorted()) {
+    if (editing && editing.id === o.id) continue;
+    drawObj(ctx, o);
+  }
+
+  // selección
+  const sel = [...selection].map((id) => objects.get(id)).filter(Boolean);
+  if (sel.length) {
+    const lw = 1 / view.s;
+    ctx.lineWidth = lw;
+    ctx.strokeStyle = '#4a8cff';
+    ctx.setLineDash([4 * lw, 4 * lw]);
+    if (sel.length > 1) for (const o of sel) { const b = bbox(o); ctx.strokeRect(b.x, b.y, b.w, b.h); }
+    ctx.setLineDash([]);
+    const u = unionBox(sel), pad = 4 * lw;
+    ctx.strokeRect(u.x - pad, u.y - pad, u.w + pad * 2, u.h + pad * 2);
+    const hs = 10 * lw;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(u.x + u.w + pad - hs / 2, u.y + u.h + pad - hs / 2, hs, hs);
+    ctx.strokeRect(u.x + u.w + pad - hs / 2, u.y + u.h + pad - hs / 2, hs, hs);
+  }
+
+  // rectángulo de selección múltiple
+  if (drag && drag.kind === 'marquee') {
+    const b = normRect(drag.rect);
+    ctx.fillStyle = 'rgba(74,140,255,.08)';
+    ctx.strokeStyle = '#4a8cff';
+    ctx.lineWidth = 1 / view.s;
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.strokeRect(b.x, b.y, b.w, b.h);
+  }
+
+  positionCursors();
+}
+
+/* ------------------------ cambios y deshacer ------------------------ */
+function applyLocal(id, o) {
+  if (o) objects.set(id, o);
+  else { objects.delete(id); selection.delete(id); }
+}
+
+// Cambios "en vivo" (mientras se arrastra): se envían agrupados cada 40 ms.
+const pendingLive = new Set();
+let flushT = null;
+function live(id) {
+  pendingLive.add(id);
+  if (!flushT) flushT = setTimeout(flushLive, 40);
+  scheduleSave();
+  requestDraw();
+}
+function flushLive() {
+  flushT = null;
+  if (!pendingLive.size) return;
+  const ops = [...pendingLive].map((id) => ({ id, o: objects.get(id) || null }));
+  pendingLive.clear();
+  send({ t: 'ops', ops });
+}
+
+// Cambio definitivo: se aplica, se envía y queda en el historial de deshacer.
+function commit(changes, record = true) {
+  if (!changes.length) return;
+  for (const c of changes) { pendingLive.delete(c.id); applyLocal(c.id, c.after); }
+  send({ t: 'ops', ops: changes.map((c) => ({ id: c.id, o: c.after })) });
+  if (record) { undoStack.push(changes); redoStack.length = 0; if (undoStack.length > 200) undoStack.shift(); }
+  updateButtons();
+  scheduleSave();
+  requestDraw();
+}
+
+function undo() {
+  finishEdit();
+  const ch = undoStack.pop();
+  if (!ch) return;
+  commit(ch.map((c) => ({ id: c.id, before: c.after, after: c.before })), false);
+  redoStack.push(ch);
+  updateButtons();
+}
+function redo() {
+  finishEdit();
+  const ch = redoStack.pop();
+  if (!ch) return;
+  commit(ch, false);
+  undoStack.push(ch);
+  updateButtons();
+}
+
+function deleteSelection() {
+  const ch = [...selection].filter((id) => objects.has(id)).map((id) => ({ id, before: objects.get(id), after: null }));
+  selection.clear();
+  commit(ch);
+}
+
+function clearAll() {
+  if (!objects.size) return;
+  if (!confirm('¿Borrar todo el contenido de la pizarra para todos?')) return;
+  const ch = [...objects.values()].map((o) => ({ id: o.id, before: o, after: null }));
+  selection.clear();
+  commit(ch);
+}
+
+function updateButtons() {
+  $('#btnUndo').disabled = !undoStack.length;
+  $('#btnRedo').disabled = !redoStack.length;
+  $('#btnDelete').disabled = !selection.size;
+}
+
+/* ------------------------------ puntero ------------------------------ */
+const pointers = new Map();
+let pinch = null;
+
+cv.addEventListener('pointerdown', (e) => {
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) { cancelDrag(); startPinch(); return; }
+  if (pointers.size > 2) return;
+  cv.setPointerCapture(e.pointerId);
+
+  const p = toWorld(e.clientX, e.clientY);
+  mouseWorld = p;
+
+  if (editing) {
+    finishEdit();
+    if (tool === 'text') return;
+  }
+
+  if (e.button === 1 || tool === 'hand' || spaceDown) {
+    drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y };
+    cv.style.cursor = 'grabbing';
+    return;
+  }
+  if (e.button === 2) return;
+
+  switch (tool) {
+    case 'select': return selectDown(e, p);
+    case 'pen': case 'marker': {
+      const o = {
+        id: rid(), type: 'path', z: newZ(), color,
+        w: tool === 'marker' ? width * 4 : width, a: tool === 'marker' ? 0.35 : 1,
+        pts: [[r1(p.x), r1(p.y)]],
+      };
+      applyLocal(o.id, o);
+      drag = { kind: 'draw', id: o.id };
+      live(o.id);
+      return;
+    }
+    case 'line': case 'arrow': {
+      const o = { id: rid(), type: tool, z: newZ(), color, w: width, x1: p.x, y1: p.y, x2: p.x, y2: p.y };
+      applyLocal(o.id, o);
+      drag = { kind: 'shape', id: o.id, start: p };
+      return;
+    }
+    case 'rect': case 'ellipse': {
+      // w/h = tamaño de la caja, sw = grosor del trazo
+      const o = { id: rid(), type: tool, z: newZ(), color, sw: width, fill, x: p.x, y: p.y, w: 0, h: 0 };
+      applyLocal(o.id, o);
+      drag = { kind: 'shape', id: o.id, start: p };
+      return;
+    }
+    case 'text': {
+      const hit = topHit(p);
+      if (hit && hit.type === 'text') startEdit(hit);
+      else startEdit(null, p);
+      return;
+    }
+    case 'eraser':
+      drag = { kind: 'erase', erased: new Map() };
+      eraseAt(p);
+      return;
+  }
+});
+
+const r1 = (v) => Math.round(v * 10) / 10;
+
+function selectDown(e, p) {
+  // ¿agarró la esquina para cambiar tamaño?
+  if (selection.size) {
+    const sel = [...selection].map((id) => objects.get(id)).filter(Boolean);
+    const u = unionBox(sel), pad = 4 / view.s;
+    const hs = toScreen(u.x + u.w + pad, u.y + u.h + pad);
+    if (Math.hypot(e.clientX - hs.x, e.clientY - hs.y) <= 10) {
+      const keep = e.shiftKey || sel.some((o) => o.type === 'text' || o.type === 'image');
+      drag = { kind: 'resize', bb: u, keep, orig: new Map(sel.map((o) => [o.id, o])) };
+      return;
+    }
+  }
+  const hit = topHit(p);
+  if (hit) {
+    if (e.shiftKey) {
+      if (selection.has(hit.id)) selection.delete(hit.id); else selection.add(hit.id);
+    } else if (!selection.has(hit.id)) {
+      selection = new Set([hit.id]);
+    }
+    const orig = new Map([...selection].map((id) => [id, objects.get(id)]).filter((x) => x[1]));
+    drag = { kind: 'move', start: p, orig, moved: false };
+  } else {
+    if (!e.shiftKey) selection.clear();
+    drag = { kind: 'marquee', rect: { x: p.x, y: p.y, w: 0, h: 0 }, base: new Set(selection) };
+  }
+  updateButtons();
+  requestDraw();
+}
+
+window.addEventListener('pointermove', (e) => {
+  if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch) { updatePinch(); return; }
+  const p = toWorld(e.clientX, e.clientY);
+  mouseWorld = p;
+  sendCursor(p);
+  if (!drag) { hoverCursor(p); return; }
+
+  switch (drag.kind) {
+    case 'pan':
+      view.x = drag.vx - (e.clientX - drag.sx) / view.s;
+      view.y = drag.vy - (e.clientY - drag.sy) / view.s;
+      if (editing) placeEditor();
+      requestDraw();
+      break;
+    case 'draw': {
+      const o = objects.get(drag.id);
+      if (!o) { drag = null; break; }
+      const last = o.pts[o.pts.length - 1];
+      if (Math.hypot(p.x - last[0], p.y - last[1]) * view.s < 1.5) break;
+      const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+      for (const ev of evs) {
+        const q = toWorld(ev.clientX, ev.clientY);
+        o.pts.push([r1(q.x), r1(q.y)]);
+      }
+      live(o.id);
+      break;
+    }
+    case 'shape': {
+      const o = objects.get(drag.id);
+      if (!o) { drag = null; break; }
+      let n;
+      if (o.type === 'line' || o.type === 'arrow') {
+        let x2 = p.x, y2 = p.y;
+        if (e.shiftKey) { // ángulos de 45°
+          const a = Math.round(Math.atan2(y2 - o.y1, x2 - o.x1) / (Math.PI / 4)) * (Math.PI / 4);
+          const d = Math.hypot(x2 - o.x1, y2 - o.y1);
+          x2 = o.x1 + d * Math.cos(a); y2 = o.y1 + d * Math.sin(a);
+        }
+        n = { ...o, x2, y2 };
+      } else {
+        let w = p.x - drag.start.x, h = p.y - drag.start.y;
+        if (e.shiftKey) { const m = Math.max(Math.abs(w), Math.abs(h)); w = Math.sign(w || 1) * m; h = Math.sign(h || 1) * m; }
+        n = { ...o, w, h };
+      }
+      objects.set(o.id, n);
+      live(o.id);
+      break;
+    }
+    case 'move': {
+      const dx = p.x - drag.start.x, dy = p.y - drag.start.y;
+      if (!drag.moved && Math.hypot(dx, dy) * view.s < 3) break;
+      drag.moved = true;
+      for (const [id, o] of drag.orig) { objects.set(id, moveObj(o, dx, dy)); live(id); }
+      break;
+    }
+    case 'resize': {
+      const bb = drag.bb;
+      let w = Math.max(8 / view.s, p.x - bb.x), h = Math.max(8 / view.s, p.y - bb.y);
+      if (drag.keep && bb.w && bb.h) { const k = Math.max(w / bb.w, h / bb.h); w = bb.w * k; h = bb.h * k; }
+      const nb = { x: bb.x, y: bb.y, w, h };
+      for (const [id, o] of drag.orig) { objects.set(id, scaleObj(o, bb, nb)); live(id); }
+      break;
+    }
+    case 'marquee': {
+      drag.rect.w = p.x - drag.rect.x;
+      drag.rect.h = p.y - drag.rect.y;
+      const r = normRect(drag.rect);
+      selection = new Set(drag.base);
+      for (const o of objects.values()) {
+        const b = bbox(o);
+        if (b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h) selection.add(o.id);
+      }
+      updateButtons();
+      requestDraw();
+      break;
+    }
+    case 'erase': eraseAt(p); break;
+  }
+});
+
+window.addEventListener('pointerup', endPointer);
+window.addEventListener('pointercancel', endPointer);
+
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (pinch) { if (pointers.size < 2) pinch = null; return; }
+  if (!drag) return;
+  const d = drag;
+  drag = null;
+  switch (d.kind) {
+    case 'pan': hoverCursor(mouseWorld); break;
+    case 'draw': {
+      const o = objects.get(d.id);
+      if (o) commit([{ id: o.id, before: null, after: o }]);
+      break;
+    }
+    case 'shape': {
+      let o = objects.get(d.id);
+      if (!o) break;
+      const tiny = (o.type === 'line' || o.type === 'arrow')
+        ? Math.hypot(o.x2 - o.x1, o.y2 - o.y1) * view.s < 3
+        : Math.abs(o.w) * view.s < 3 && Math.abs(o.h) * view.s < 3;
+      if (tiny) { applyLocal(o.id, null); send({ t: 'ops', ops: [{ id: o.id, o: null }] }); requestDraw(); break; }
+      if (o.type === 'rect' || o.type === 'ellipse') {
+        const b = normRect(o);
+        o = { ...o, x: b.x, y: b.y, w: b.w, h: b.h };
+      }
+      commit([{ id: o.id, before: null, after: o }]);
+      break;
+    }
+    case 'move':
+    case 'resize': {
+      if (d.kind === 'move' && !d.moved) break;
+      commit([...d.orig].map(([id, before]) => ({ id, before, after: objects.get(id) || null })));
+      break;
+    }
+    case 'marquee': requestDraw(); break;
+    case 'erase':
+      if (d.erased.size) commit([...d.erased].map(([id, before]) => ({ id, before, after: null })));
+      break;
+  }
+}
+
+function cancelDrag() {
+  if (!drag) return;
+  const d = drag;
+  drag = null;
+  if (d.kind === 'draw' || d.kind === 'shape') {
+    applyLocal(d.id, null);
+    send({ t: 'ops', ops: [{ id: d.id, o: null }] });
+  } else if (d.kind === 'move' || d.kind === 'resize') {
+    for (const [id, o] of d.orig) { objects.set(id, o); live(id); }
+  } else if (d.kind === 'erase') {
+    for (const [id, o] of d.erased) { objects.set(id, o); live(id); }
+  }
+  requestDraw();
+}
+
+function eraseAt(p) {
+  for (const o of [...objects.values()]) {
+    if (hitErase(o, p)) {
+      drag.erased.set(o.id, o);
+      applyLocal(o.id, null);
+      pendingLive.add(o.id);
+      live(o.id);
+    }
+  }
+}
+
+function hoverCursor(p) {
+  const map = { select: 'default', hand: 'grab', pen: 'crosshair', marker: 'crosshair', line: 'crosshair', arrow: 'crosshair', rect: 'crosshair', ellipse: 'crosshair', text: 'text', eraser: 'cell' };
+  let c = spaceDown ? 'grab' : map[tool];
+  if (tool === 'select' && !spaceDown) {
+    if (selection.size) {
+      const sel = [...selection].map((id) => objects.get(id)).filter(Boolean);
+      if (sel.length) {
+        const u = unionBox(sel), pad = 4 / view.s;
+        const hs = toScreen(u.x + u.w + pad, u.y + u.h + pad), s = toScreen(p.x, p.y);
+        if (Math.hypot(s.x - hs.x, s.y - hs.y) <= 10) c = 'nwse-resize';
+      }
+    }
+    if (c === 'default' && topHit(p)) c = 'move';
+  }
+  cv.style.cursor = c;
+}
+
+function startPinch() {
+  const [a, b] = [...pointers.values()];
+  pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, s: view.s, mid: toWorld((a.x + b.x) / 2, (a.y + b.y) / 2) };
+}
+function updatePinch() {
+  const [a, b] = [...pointers.values()];
+  if (!b) return;
+  const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+  const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+  view.s = clamp(pinch.s * d / pinch.d, 0.1, 8);
+  view.x = pinch.mid.x - mx / view.s;
+  view.y = pinch.mid.y - my / view.s;
+  $('#zoomReset').textContent = Math.round(view.s * 100) + '%';
+  requestDraw();
+}
+
+// Rueda: desplaza. Ctrl + rueda (o pellizco en trackpad): zoom.
+cv.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (e.ctrlKey || e.metaKey) {
+    zoomAt(e.clientX, e.clientY, view.s * Math.exp(-e.deltaY * 0.01));
+  } else {
+    view.x += (e.shiftKey ? e.deltaY : e.deltaX) / view.s;
+    view.y += (e.shiftKey ? 0 : e.deltaY) / view.s;
+    if (editing) placeEditor();
+    requestDraw();
+  }
+}, { passive: false });
+
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+
+cv.addEventListener('dblclick', (e) => {
+  if (tool !== 'select') return;
+  const p = toWorld(e.clientX, e.clientY);
+  const hit = topHit(p);
+  if (hit && hit.type === 'text') startEdit(hit);
+  else if (!hit) startEdit(null, p);
+});
+
+/* ------------------------------ texto ------------------------------ */
+const ed = $('#textEditor');
+
+function startEdit(obj, p) {
+  finishEdit();
+  if (obj) {
+    editing = { id: obj.id, before: obj, isNew: false };
+  } else {
+    const size = TEXT_SIZES[width] || 24;
+    const o = { id: rid(), type: 'text', z: newZ(), color: color === '#ffffff' ? '#1e1e1e' : color, size, text: '', x: p.x, y: p.y - size * 0.6 };
+    applyLocal(o.id, o);
+    editing = { id: o.id, before: null, isNew: true };
+  }
+  selection = new Set([editing.id]);
+  const o = objects.get(editing.id);
+  ed.value = o.text;
+  ed.style.display = 'block';
+  placeEditor();
+  setTimeout(() => { ed.focus(); ed.setSelectionRange(ed.value.length, ed.value.length); }, 0);
+  updateButtons();
+  requestDraw();
+}
+
+function placeEditor() {
+  if (!editing) return;
+  const o = objects.get(editing.id);
+  if (!o) { editing = null; ed.style.display = 'none'; return; }
+  const s = toScreen(o.x, o.y), b = textBox(o);
+  ed.style.left = s.x + 'px';
+  ed.style.top = s.y + 'px';
+  ed.style.fontSize = o.size * view.s + 'px';
+  ed.style.color = o.color;
+  ed.style.width = Math.max(40, b.w * view.s + o.size * view.s) + 'px';
+  ed.style.height = b.h * view.s + 4 + 'px';
+}
+
+ed.addEventListener('input', () => {
+  if (!editing) return;
+  const o = objects.get(editing.id);
+  if (!o) return;
+  objects.set(o.id, { ...o, text: ed.value });
+  placeEditor();
+  if (ed.value.trim() || !editing.isNew) live(o.id);
+});
+
+ed.addEventListener('keydown', (e) => {
+  e.stopPropagation();
+  if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) { e.preventDefault(); finishEdit(); }
+});
+ed.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== ed) finishEdit(); }, 0));
+
+function finishEdit() {
+  if (!editing) return;
+  const { id, before, isNew } = editing;
+  editing = null;
+  ed.style.display = 'none';
+  ed.blur();
+  const o = objects.get(id);
+  if (!o) { requestDraw(); return; }
+  if (!o.text.trim()) {
+    selection.delete(id);
+    if (isNew) { applyLocal(id, null); send({ t: 'ops', ops: [{ id, o: null }] }); requestDraw(); }
+    else commit([{ id, before, after: null }]);
+    return;
+  }
+  if (!isNew && before && before.text === o.text) { requestDraw(); return; }
+  commit([{ id, before, after: o }]);
+}
+
+/* ------------------------ copiar / pegar ------------------------ */
+let clip = null;      // { objs, plain }
+let pasteCount = 0;
+let copyFired = true, pasteFired = true;
+const isTyping = () => {
+  const a = document.activeElement;
+  return a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA');
+};
+
+document.addEventListener('copy', (e) => {
+  copyFired = true;
+  if (isTyping() || !selection.size) return;
+  e.preventDefault();
+  copySelection(e.clipboardData);
+});
+
+document.addEventListener('cut', (e) => {
+  copyFired = true;
+  if (isTyping() || !selection.size) return;
+  e.preventDefault();
+  copySelection(e.clipboardData);
+  deleteSelection();
+});
+
+function copySelection(dt) {
+  const objs = sorted().filter((o) => selection.has(o.id));
+  const texts = objs.filter((o) => o.type === 'text').map((o) => o.text);
+  const plain = texts.length ? texts.join('\n') : `[Pizarra: ${objs.length} elemento(s)]`;
+  clip = { objs, plain };
+  pasteCount = 0;
+  if (dt) {
+    dt.setData('text/plain', plain);
+    try { dt.setData('application/x-pizarra', JSON.stringify(objs)); } catch (_) { /* no soportado */ }
+  }
+  toast(`Copiado: ${objs.length} elemento(s)`);
+}
+
+document.addEventListener('paste', async (e) => {
+  pasteFired = true;
+  if (isTyping()) return;
+  e.preventDefault();
+  const dt = e.clipboardData;
+  if (!dt) return;
+
+  // 1) elementos de otra pizarra (otra pestaña o PC del mismo navegador)
+  let raw = '';
+  try { raw = dt.getData('application/x-pizarra'); } catch (_) { /* nada */ }
+  if (raw) { try { pasteObjects(JSON.parse(raw)); return; } catch (_) { /* sigue */ } }
+
+  // 2) imágenes (captura de pantalla, imagen copiada)
+  for (const item of dt.items || []) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      await addImage(item.getAsFile(), mouseWorld);
+      return;
+    }
+  }
+
+  // 3) texto
+  const text = dt.getData('text/plain');
+  if (clip && text === clip.plain) { pasteObjects(clip.objs); return; }
+  if (text && text.trim()) addText(text.replace(/\r\n/g, '\n'), mouseWorld);
+});
+
+function pasteObjects(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  const bb = unionBox(list);
+  pasteCount++;
+  const off = 20 * (pasteCount - 1) / view.s;
+  const dx = mouseWorld.x - (bb.x + bb.w / 2) + off, dy = mouseWorld.y - (bb.y + bb.h / 2) + off;
+  const base = newZ();
+  const ch = list.map((o, i) => {
+    const n = { ...moveObj(o, dx, dy), id: rid(), z: base + i * 0.001 };
+    return { id: n.id, before: null, after: n };
+  });
+  commit(ch);
+  selection = new Set(ch.map((c) => c.id));
+  setTool('select');
+  updateButtons();
+  requestDraw();
+}
+
+function duplicate() {
+  const objs = sorted().filter((o) => selection.has(o.id));
+  if (!objs.length) return;
+  const base = newZ();
+  const ch = objs.map((o, i) => {
+    const n = { ...moveObj(o, 20 / view.s, 20 / view.s), id: rid(), z: base + i * 0.001 };
+    return { id: n.id, before: null, after: n };
+  });
+  commit(ch);
+  selection = new Set(ch.map((c) => c.id));
+  updateButtons();
+}
+
+function addText(text, at) {
+  const size = TEXT_SIZES[width] || 24;
+  const o = { id: rid(), type: 'text', z: newZ(), color: color === '#ffffff' ? '#1e1e1e' : color, size, text, x: at.x, y: at.y };
+  commit([{ id: o.id, before: null, after: o }]);
+  selection = new Set([o.id]);
+  setTool('select');
+}
+
+function shrinkImage(blob) {
+  return new Promise((res) => {
+    const url = URL.createObjectURL(blob);
+    const im = new Image();
+    im.onload = () => {
+      const k = Math.min(1, 1600 / Math.max(im.naturalWidth, im.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(im.naturalWidth * k));
+      c.height = Math.max(1, Math.round(im.naturalHeight * k));
+      c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+      let src = c.toDataURL('image/webp', 0.85);
+      if (!src.startsWith('data:image/webp')) src = c.toDataURL('image/png');
+      URL.revokeObjectURL(url);
+      res({ src, w: c.width, h: c.height });
+    };
+    im.onerror = () => { URL.revokeObjectURL(url); res(null); };
+    im.src = url;
+  });
+}
+
+async function addImage(blob, at) {
+  if (!blob) return;
+  const r = await shrinkImage(blob);
+  if (!r) { toast('No se pudo leer la imagen'); return; }
+  const max = 600 / view.s;
+  const k = Math.min(1, max / Math.max(r.w, r.h));
+  const w = r.w * k, h = r.h * k;
+  const o = { id: rid(), type: 'image', z: newZ(), src: r.src, x: at.x - w / 2, y: at.y - h / 2, w, h };
+  commit([{ id: o.id, before: null, after: o }]);
+  selection = new Set([o.id]);
+  setTool('select');
+}
+
+// arrastrar y soltar imágenes
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  const p = toWorld(e.clientX, e.clientY);
+  for (const f of e.dataTransfer.files) if (f.type.startsWith('image/')) await addImage(f, p);
+});
+
+/* ------------------------------ teclado ------------------------------ */
+const KEYS = { v: 'select', h: 'hand', p: 'pen', m: 'marker', l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', t: 'text', e: 'eraser' };
+
+window.addEventListener('keydown', (e) => {
+  if (isTyping()) return;
+  const k = e.key.toLowerCase();
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
+  if (mod && (k === 'y' || (k === 'z' && e.shiftKey))) { e.preventDefault(); redo(); return; }
+  if (mod && k === 'a') { e.preventDefault(); selection = new Set(objects.keys()); setTool('select'); updateButtons(); requestDraw(); return; }
+  if (mod && k === 'd') { e.preventDefault(); duplicate(); return; }
+  // Respaldo: si el navegador no dispara los eventos copy/paste, se usa el portapapeles interno.
+  if (mod && (k === 'c' || k === 'x') && selection.size) {
+    copyFired = false;
+    setTimeout(() => {
+      if (copyFired) return;
+      copySelection(null);
+      if (k === 'x') deleteSelection();
+    }, 60);
+    return;
+  }
+  if (mod && k === 'v') {
+    pasteFired = false;
+    setTimeout(() => { if (!pasteFired && clip) pasteObjects(clip.objs); }, 120);
+    return;
+  }
+  if (mod) return;
+  if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelection(); return; }
+  if (e.key === 'Escape') { selection.clear(); updateButtons(); requestDraw(); return; }
+  if (e.key === 'Enter' && selection.size === 1) {
+    const o = objects.get([...selection][0]);
+    if (o && o.type === 'text') { e.preventDefault(); startEdit(o); }
+    return;
+  }
+  if (e.key === ' ') { if (!spaceDown) { spaceDown = true; cv.style.cursor = 'grab'; } e.preventDefault(); return; }
+  if (e.key.startsWith('Arrow') && selection.size) {
+    e.preventDefault();
+    const st = (e.shiftKey ? 10 : 1) / view.s;
+    const dx = e.key === 'ArrowLeft' ? -st : e.key === 'ArrowRight' ? st : 0;
+    const dy = e.key === 'ArrowUp' ? -st : e.key === 'ArrowDown' ? st : 0;
+    commit([...selection].filter((id) => objects.has(id)).map((id) => ({ id, before: objects.get(id), after: moveObj(objects.get(id), dx, dy) })));
+    return;
+  }
+  if (KEYS[k]) setTool(KEYS[k]);
+});
+window.addEventListener('keyup', (e) => {
+  if (e.key === ' ') { spaceDown = false; hoverCursor(mouseWorld); }
+});
+
+/* --------------------------- barra de herramientas --------------------------- */
+function setTool(t) {
+  if (tool !== t && editing) finishEdit();
+  tool = t;
+  if (t !== 'select') { selection.clear(); updateButtons(); }
+  document.querySelectorAll('.tool[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
+  hoverCursor(mouseWorld);
+  requestDraw();
+}
+document.querySelectorAll('.tool[data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
+
+// Al cambiar color/grosor con algo seleccionado, se aplica a la selección.
+function restyleSelection(fn) {
+  const ch = [];
+  for (const id of selection) {
+    const o = objects.get(id);
+    if (!o || o.type === 'image') continue;
+    const n = fn(o);
+    if (n) ch.push({ id, before: o, after: n });
+  }
+  commit(ch);
+}
+
+function setColor(c) {
+  color = c;
+  $('#colorPicker').value = c;
+  document.querySelectorAll('.sw').forEach((s) => s.classList.toggle('active', s.dataset.c === c));
+  if (selection.size) restyleSelection((o) => ({ ...o, color: c }));
+}
+function setWidth(w) {
+  width = w;
+  document.querySelectorAll('.wd').forEach((s) => s.classList.toggle('active', +s.dataset.w === w));
+  if (selection.size) restyleSelection((o) => {
+    if (o.type === 'text') return { ...o, size: TEXT_SIZES[w] };
+    if (o.type === 'path') return { ...o, w: o.a < 1 ? w * 4 : w };
+    if (o.type === 'rect' || o.type === 'ellipse') return { ...o, sw: w };
+    return { ...o, w };
+  });
+}
+
+const swc = $('#swatches');
+COLORS.forEach((c) => {
+  const s = document.createElement('button');
+  s.className = 'sw'; s.dataset.c = c; s.style.background = c; s.title = c;
+  s.onclick = () => setColor(c);
+  swc.appendChild(s);
+});
+$('#colorPicker').addEventListener('input', (e) => setColor(e.target.value));
+
+const wdc = $('#widths');
+WIDTHS.forEach((w) => {
+  const b = document.createElement('button');
+  b.className = 'wd'; b.dataset.w = w; b.title = 'Grosor ' + w;
+  const i = document.createElement('i');
+  i.style.width = i.style.height = Math.min(18, w + 2) + 'px';
+  b.appendChild(i);
+  b.onclick = () => setWidth(w);
+  wdc.appendChild(b);
+});
+
+$('#fillToggle').addEventListener('change', (e) => {
+  fill = e.target.checked;
+  if (selection.size) restyleSelection((o) => (o.type === 'rect' || o.type === 'ellipse') ? { ...o, fill } : null);
+});
+
+$('#btnUndo').onclick = undo;
+$('#btnRedo').onclick = redo;
+$('#btnDelete').onclick = deleteSelection;
+$('#btnClear').onclick = clearAll;
+$('#btnExport').onclick = exportPNG;
+$('#btnImage').onclick = () => $('#fileInput').click();
+$('#fileInput').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (f) await addImage(f, toWorld(innerWidth / 2, innerHeight / 2));
+});
+$('#zoomIn').onclick = () => zoomAt(innerWidth / 2, innerHeight / 2, view.s * 1.25);
+$('#zoomOut').onclick = () => zoomAt(innerWidth / 2, innerHeight / 2, view.s / 1.25);
+$('#zoomReset').onclick = () => zoomAt(innerWidth / 2, innerHeight / 2, 1);
+
+function exportPNG() {
+  const all = sorted();
+  if (!all.length) { toast('La pizarra está vacía'); return; }
+  const bb = unionBox(all), pad = 40;
+  const sc = Math.min(2, 8000 / Math.max(bb.w + pad * 2, bb.h + pad * 2));
+  const c = document.createElement('canvas');
+  c.width = Math.ceil((bb.w + pad * 2) * sc);
+  c.height = Math.ceil((bb.h + pad * 2) * sc);
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff';
+  x.fillRect(0, 0, c.width, c.height);
+  x.setTransform(sc, 0, 0, sc, (pad - bb.x) * sc, (pad - bb.y) * sc);
+  all.forEach((o) => drawObj(x, o));
+  const a = document.createElement('a');
+  a.download = `pizarra-${net.code || 'local'}.png`;
+  a.href = c.toDataURL('image/png');
+  a.click();
+}
+
+/* ------------------------------ red (PeerJS) ------------------------------ */
+const net = {
+  role: null,          // 'host' | 'client' | null
+  code: null,
+  peer: null,
+  hostConn: null,      // cliente -> anfitrión
+  conns: new Map(),    // anfitrión: peerId -> { conn, user, last }
+  lastHost: 0,
+  recovering: false,
+};
+
+function send(msg, except) {
+  if (net.role === 'host') {
+    for (const e of net.conns.values()) {
+      if (e.conn !== except && e.conn.open) { try { e.conn.send(msg); } catch (_) { /* nada */ } }
+    }
+  } else if (net.role === 'client' && net.hostConn && net.hostConn.open) {
+    try { net.hostConn.send(msg); } catch (_) { /* nada */ }
+  }
+}
+
+function applyRemoteOps(ops) {
+  for (const { id, o } of ops) {
+    if (editing && editing.id === id) continue;
+    if (drag && drag.id === id) continue;
+    applyLocal(id, o);
+  }
+  updateButtons();
+  scheduleSave();
+  requestDraw();
+}
+
+function onData(msg, conn) {
+  if (!msg || typeof msg !== 'object') return;
+  if (net.role === 'host') {
+    const e = net.conns.get(conn.peer);
+    if (e) e.last = Date.now();
+    switch (msg.t) {
+      case 'hello':
+        if (e) e.user = msg.user;
+        conn.send({ t: 'init', objects: [...objects.values()] });
+        broadcastPeers();
+        toast(`${msg.user && msg.user.name || 'Alguien'} se unió`);
+        break;
+      case 'ops':
+        applyRemoteOps(msg.ops);
+        send(msg, conn);
+        break;
+      case 'cursor':
+        showCursor(msg);
+        send(msg, conn);
+        break;
+    }
+  } else if (net.role === 'client') {
+    net.lastHost = Date.now();
+    switch (msg.t) {
+      case 'init':
+        objects.clear();
+        for (const o of msg.objects || []) objects.set(o.id, o);
+        selection = new Set([...selection].filter((id) => objects.has(id)));
+        scheduleSave();
+        requestDraw();
+        break;
+      case 'ops': applyRemoteOps(msg.ops); break;
+      case 'peers': renderPeople(msg.list); break;
+      case 'cursor': showCursor(msg); break;
+      case 'bye': onHostLost(); break;
+    }
+  }
+}
+
+function openHost(code) {
+  return new Promise((resolve, reject) => {
+    const p = new Peer(PREFIX + code.toLowerCase(), { debug: 1 });
+    let opened = false;
+    p.on('open', () => { opened = true; resolve(p); });
+    p.on('error', (e) => {
+      if (!opened) { p.destroy(); reject(e); } else console.warn('peer', e.type);
+    });
+  });
+}
+
+function openClient(code) {
+  return new Promise((resolve, reject) => {
+    const p = new Peer({ debug: 1 });
+    let done = false;
+    const fail = (e) => {
+      if (done) return;
+      done = true; clearTimeout(t); p.destroy(); reject(e || { type: 'unknown' });
+    };
+    const t = setTimeout(() => fail({ type: 'timeout' }), 15000);
+    p.on('error', (e) => { if (!done) fail(e); else console.warn('peer', e.type); });
+    p.on('open', () => {
+      const c = p.connect(PREFIX + code.toLowerCase(), { reliable: true });
+      c.on('open', () => { if (done) return; done = true; clearTimeout(t); resolve({ peer: p, conn: c }); });
+      c.on('error', fail);
+    });
+  });
+}
+
+function setupHost(p, code) {
+  net.role = 'host';
+  net.code = code;
+  net.peer = p;
+  net.hostConn = null;
+  net.conns = new Map();
+  net.recovering = false;
+  if (!objects.size) loadSaved(code);
+
+  p.on('connection', (conn) => {
+    conn.on('open', () => net.conns.set(conn.peer, { conn, user: null, last: Date.now() }));
+    conn.on('data', (d) => onData(d, conn));
+    conn.on('close', () => dropConn(conn.peer));
+    conn.on('error', () => dropConn(conn.peer));
+  });
+  p.on('disconnected', () => {
+    setTimeout(() => { if (net.peer === p && !p.destroyed && p.disconnected) { try { p.reconnect(); } catch (_) { /* nada */ } } }, 1500);
+  });
+  onConnected();
+}
+
+function dropConn(id) {
+  const e = net.conns.get(id);
+  if (!e) return;
+  net.conns.delete(id);
+  try { e.conn.close(); } catch (_) { /* nada */ }
+  if (e.user) { removeCursor(e.user.id); toast(`${e.user.name} salió`); }
+  broadcastPeers();
+}
+
+function setupClient({ peer, conn }, code) {
+  net.role = 'client';
+  net.code = code;
+  net.peer = peer;
+  net.hostConn = conn;
+  net.lastHost = Date.now();
+  net.recovering = false;
+  conn.on('data', (d) => onData(d, conn));
+  conn.on('close', () => { if (net.hostConn === conn) onHostLost(); });
+  conn.send({ t: 'hello', user: meInfo() });
+  onConnected();
+}
+
+function broadcastPeers() {
+  const list = [meInfo(), ...[...net.conns.values()].filter((e) => e.user).map((e) => e.user)];
+  renderPeople(list);
+  send({ t: 'peers', list });
+  const ids = new Set(list.map((u) => u.id));
+  for (const id of [...remoteCursors.keys()]) if (!ids.has(id)) removeCursor(id);
+}
+
+// latido: el anfitrión avisa que sigue vivo; los clientes también
+setInterval(() => {
+  if (net.role === 'host') {
+    send({ t: 'ping' });
+    const now = Date.now();
+    for (const [id, e] of net.conns) if (now - e.last > 15000) dropConn(id);
+  } else if (net.role === 'client') {
+    send({ t: 'ping' });
+    if (Date.now() - net.lastHost > 12000) onHostLost();
+  }
+}, 3000);
+
+async function onHostLost() {
+  if (net.recovering || net.role !== 'client') return;
+  net.recovering = true;
+  const code = net.code;
+  try { net.peer.destroy(); } catch (_) { /* nada */ }
+  net.role = null; net.peer = null; net.hostConn = null;
+  renderPeople([meInfo()]);
+  setStatus('wait', 'Reconectando…');
+  await sleep(300 + Math.random() * 1500);
+  const r = await connectLoop(code, true);
+  if (r !== 'host' && r !== 'client') setStatus('err', 'Sin conexión');
+}
+
+// Une a una sesión; si nadie la tiene abierta y se puede, la toma como anfitrión.
+async function connectLoop(code, canClaim) {
+  net.code = code;
+  let claim = false;
+  for (let i = 0; i < 12; i++) {
+    if (claim) {
+      try { const p = await openHost(code); setupHost(p, code); return 'host'; }
+      catch (e) { if (e.type !== 'unavailable-id') console.warn('host', e.type); }
+    }
+    try { const r = await openClient(code); setupClient(r, code); return 'client'; }
+    catch (e) {
+      console.warn('cliente', e.type);
+      if (e.type === 'peer-unavailable' && !canClaim) return 'notfound';
+    }
+    claim = canClaim;
+    await sleep(700 + Math.random() * 1300);
+  }
+  return 'fail';
+}
+
+async function createBoard() {
+  setStatus('wait', 'Creando…');
+  for (let i = 0; i < 6; i++) {
+    const code = Array.from({ length: 6 }, () => ALPH[Math.floor(Math.random() * ALPH.length)]).join('');
+    try {
+      const p = await openHost(code);
+      objects.clear();
+      setupHost(p, code);
+      return true;
+    } catch (e) {
+      if (e.type !== 'unavailable-id') { console.warn(e); lobbyMsg('No se pudo conectar al servidor. Revisa tu internet e inténtalo de nuevo.'); setStatus('err', 'Sin conexión'); return false; }
+    }
+  }
+  return false;
+}
+
+async function joinBoard(code) {
+  code = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (code.length !== 6) { lobbyMsg('El código tiene 6 caracteres.'); return; }
+  lobbyMsg('Conectando…', true);
+  setStatus('wait', 'Conectando…');
+  const r = await connectLoop(code, hasSaved(code));
+  if (r === 'notfound') {
+    setStatus('err', 'No encontrada');
+    lobbyMsg(`No hay nadie con la pizarra ${code} abierta.`, false, code);
+  } else if (r === 'fail') {
+    setStatus('err', 'Sin conexión');
+    lobbyMsg('No se pudo conectar. Puede que una red o firewall bloquee la conexión.');
+  }
+}
+
+function onConnected() {
+  $('#lobby').classList.add('hidden');
+  $('#codeChip').textContent = net.code;
+  history.replaceState(null, '', location.pathname + '?c=' + net.code);
+  setStatus('ok', net.role === 'host' ? 'Conectado · anfitrión' : 'Conectado');
+  if (net.role === 'host') broadcastPeers();
+  requestDraw();
+}
+
+function shareLink() {
+  return location.origin + location.pathname + '?c=' + net.code;
+}
+
+window.addEventListener('beforeunload', () => {
+  if (net.role === 'host') send({ t: 'bye' });
+  saveNow();
+  try { net.peer && net.peer.destroy(); } catch (_) { /* nada */ }
+});
+
+/* -------------------------- cursores remotos -------------------------- */
+const remoteCursors = new Map();
+let lastCursorSend = 0;
+
+function sendCursor(p) {
+  if (!net.role) return;
+  const now = Date.now();
+  if (now - lastCursorSend < 50) return;
+  lastCursorSend = now;
+  send({ t: 'cursor', u: me.id, name: me.name, color: me.color, x: r1(p.x), y: r1(p.y) });
+}
+
+function showCursor(m) {
+  if (m.u === me.id) return;
+  let c = remoteCursors.get(m.u);
+  if (!c) {
+    const el = document.createElement('div');
+    el.className = 'rcursor';
+    el.innerHTML = `<svg width="18" height="20" viewBox="0 0 18 20"><path d="M1 1l6 17 2.5-7L17 8.5z" fill="${m.color}" stroke="#fff" stroke-width="1.5"/></svg><span style="background:${m.color}"></span>`;
+    el.querySelector('span').textContent = m.name || 'Invitado';
+    $('#cursors').appendChild(el);
+    c = { el };
+    remoteCursors.set(m.u, c);
+  }
+  c.x = m.x; c.y = m.y; c.t = Date.now();
+  c.el.style.opacity = 1;
+  positionCursors();
+}
+
+function positionCursors() {
+  const now = Date.now();
+  for (const c of remoteCursors.values()) {
+    const s = toScreen(c.x, c.y);
+    c.el.style.transform = `translate(${s.x}px, ${s.y}px)`;
+    if (now - c.t > 8000) c.el.style.opacity = 0;
+  }
+}
+setInterval(positionCursors, 2000);
+
+function removeCursor(id) {
+  const c = remoteCursors.get(id);
+  if (c) { c.el.remove(); remoteCursors.delete(id); }
+}
+
+/* ------------------------------ guardado local ------------------------------ */
+let saveT = null;
+function scheduleSave() {
+  if (!net.code) return;
+  clearTimeout(saveT);
+  saveT = setTimeout(saveNow, 1000);
+}
+function saveNow() {
+  if (!net.code) return;
+  try { localStorage.setItem('pz:b:' + net.code, JSON.stringify([...objects.values()])); }
+  catch (_) { /* sin espacio: se ignora */ }
+}
+function hasSaved(code) { return !!localStorage.getItem('pz:b:' + code); }
+function loadSaved(code) {
+  try {
+    const arr = JSON.parse(localStorage.getItem('pz:b:' + code) || '[]');
+    for (const o of arr) objects.set(o.id, o);
+  } catch (_) { /* nada */ }
+}
+
+/* ------------------------------ interfaz ------------------------------ */
+function setStatus(kind, text) {
+  const s = $('#status');
+  s.className = 'status ' + kind;
+  s.querySelector('span').textContent = text;
+}
+
+function renderPeople(list) {
+  const el = $('#people');
+  el.innerHTML = '';
+  for (const u of list.slice(0, 8)) {
+    const a = document.createElement('span');
+    a.className = 'av';
+    a.style.background = u.color;
+    a.textContent = (u.name || '?').trim().slice(0, 1).toUpperCase();
+    a.title = u.name + (u.id === me.id ? ' (tú)' : '');
+    el.appendChild(a);
+  }
+  if (list.length > 8) {
+    const a = document.createElement('span');
+    a.className = 'av'; a.style.background = '#888'; a.textContent = '+' + (list.length - 8);
+    el.appendChild(a);
+  }
+}
+
+let toastT = null;
+function toast(t) {
+  const el = $('#toast');
+  el.textContent = t;
+  el.classList.add('show');
+  clearTimeout(toastT);
+  toastT = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+async function copyText(t, okMsg) {
+  try { await navigator.clipboard.writeText(t); toast(okMsg); }
+  catch (_) { prompt('Copia esto:', t); }
+}
+
+$('#btnCopyLink').onclick = () => net.code && copyText(shareLink(), 'Enlace copiado. ¡Compártelo!');
+$('#codeChip').onclick = () => net.code && copyText(net.code, 'Código copiado');
+
+function lobbyMsg(text, neutral, claimCode) {
+  $('#lobby').classList.remove('hidden');
+  const m = $('#lobbyMsg');
+  m.style.color = neutral ? '#555' : '';
+  m.textContent = text;
+  if (claimCode) {
+    const b = document.createElement('button');
+    b.className = 'btn';
+    b.textContent = `Abrir una pizarra nueva con el código ${claimCode}`;
+    b.onclick = async () => {
+      lobbyMsg('Creando…', true);
+      try { const p = await openHost(claimCode); setupHost(p, claimCode); }
+      catch (_) { joinBoard(claimCode); }
+    };
+    m.appendChild(document.createElement('br'));
+    m.appendChild(b);
+  }
+}
+
+function ensureName() {
+  let n = $('#nameInput').value.trim();
+  if (!n) n = me.name || 'Invitado ' + Math.floor(10 + Math.random() * 90);
+  me.name = n;
+  localStorage.setItem('pz:name', n);
+}
+
+$('#btnCreate').onclick = async () => {
+  ensureName();
+  lobbyMsg('Creando pizarra…', true);
+  await createBoard();
+};
+$('#btnJoin').onclick = () => { ensureName(); joinBoard($('#codeInput').value); };
+$('#codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btnJoin').click(); });
+$('#codeInput').addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase(); });
+
+/* ------------------------------ inicio ------------------------------ */
+function init() {
+  resize();
+  setColor(COLORS[0]);
+  setWidth(4);
+  setTool('pen');
+  updateButtons();
+  $('#nameInput').value = me.name;
+  $('#lobbyMsg').textContent = '';
+
+  if (typeof Peer === 'undefined') {
+    lobbyMsg('No se pudo cargar la librería de conexión (PeerJS). Revisa tu internet.');
+    return;
+  }
+
+  const code = new URLSearchParams(location.search).get('c');
+  if (code) {
+    $('#codeInput').value = code.toUpperCase();
+    if (me.name) joinBoard(code);           // ya tiene nombre: entra directo
+    else $('#nameInput').focus();
+  } else {
+    $('#nameInput').focus();
+  }
+}
+init();
