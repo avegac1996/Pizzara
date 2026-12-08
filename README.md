@@ -13,7 +13,7 @@ Pizarra en tiempo real para varias PCs. No necesita servidor propio: es una pág
 
 - No se guarda nada: el contenido vive solo mientras la sesión está abierta.
 - Quien creó el tablero es el anfitrión. Con **⏹ Finalizar** aparece un aviso; al confirmar, la sesión se cierra para todos y se borra el contenido. Si el anfitrión cierra o recarga la pestaña, el navegador le pide confirmación y la sesión termina igual.
-- Cada sesión dura como máximo **1 semana**. Al cumplirse, se cierra sola y se borra el contenido. El tiempo restante se ve arriba (⏳).
+- Cada sesión dura como máximo **12 horas**. Al cumplirse, se cierra sola y se borra el contenido. El tiempo restante se ve arriba (⏳).
 - Los participantes pueden salir con **🚪 Salir** sin afectar a los demás.
 - **🔄 Actualizar:** si algo no aparece, pulsa este botón en lugar de recargar la página. Un participante vuelve a recibir todo el contenido del anfitrión; el anfitrión reenvía la pizarra a todos. No recargues la pestaña del anfitrión: eso finaliza la sesión.
 - Si la conexión de un participante se corta un momento, al volver se reconecta y se pone al día solo.
@@ -71,4 +71,4 @@ Abre `http://localhost:8080` en dos pestañas o en dos PCs de la misma red.
 - Usa los servidores MQTT públicos y gratuitos de EMQX (y de HiveMQ como respaldo). Solo reenvían mensajes cifrados y no guardan nada, pero no tienen garantía de servicio.
 - Si la conexión del anfitrión se corta, los demás lo esperan hasta 45 segundos; si no vuelve, la sesión termina para todos.
 - El código de acceso se comprueba en el navegador (como hash) y además es parte de la clave de cifrado: sin él no se puede leer ni escribir en un tablero. Como la página es pública, no es una protección fuerte: sirve para que no entre cualquiera por accidente.
-- La sesión existe mientras la pestaña del anfitrión esté abierta; para que dure la semana completa, esa pestaña debe seguir abierta.
+- La sesión existe mientras la pestaña del anfitrión esté abierta; para que dure las 12 horas completas, esa pestaña debe seguir abierta.

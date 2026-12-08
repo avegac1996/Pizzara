@@ -1157,7 +1157,7 @@ function exportPNG() {
 /* ------------------------------ acceso ------------------------------ */
 // Código de acceso (solo lo conoce el desarrollador). Se guarda como hash SHA-256.
 const ACCESS_HASH = 'a2c0856afb1ddcc303bd7be6d29786e589f07ba03156d5b750312b63a2b56a23';
-const SESSION_MAX = 7 * 24 * 60 * 60 * 1000; // 1 semana
+const SESSION_MAX = 12 * 60 * 60 * 1000; // 12 horas
 let accessCode = null; // solo en memoria, para derivar la clave del tablero
 
 async function sha256(t) {
@@ -1375,7 +1375,7 @@ function handle(m) {
           break;
         }
         if (net.ready && m.f === net.hostId) endSession(m.reason === 'expired'
-          ? 'La sesión llegó a su límite de 1 semana. Se cerró y se borró todo el contenido.'
+          ? 'La sesión llegó a su límite de 12 horas. Se cerró y se borró todo el contenido.'
           : 'El anfitrión finalizó la sesión. Se borró todo el contenido.');
         break;
     }
@@ -1557,12 +1557,12 @@ function broadcastPeers() {
   for (const id of [...remoteCursors.keys()]) if (!ids.has(id)) removeCursor(id);
 }
 
-// latido, caducidad de 1 semana y cuenta regresiva
+// latido, caducidad de 12 horas y cuenta regresiva
 setInterval(() => {
   if (!net.role || (net.role === 'client' && !net.ready)) return;
   if (net.expires && Date.now() >= net.expires) {
     if (net.role === 'host') send({ t: 'end', reason: 'expired' });
-    endSession('La sesión llegó a su límite de 1 semana. Se cerró y se borró todo el contenido.');
+    endSession('La sesión llegó a su límite de 12 horas. Se cerró y se borró todo el contenido.');
     return;
   }
   send({ t: 'ping', user: meInfo() });
