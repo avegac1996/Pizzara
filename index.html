@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
   <title>Pizarra colaborativa</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🖍️</text></svg>" />
-  <link rel="stylesheet" href="style.css?v=5" />
+  <link rel="stylesheet" href="style.css?v=6" />
   <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 </head>
 <body>
@@ -24,6 +24,7 @@
     <span id="status" class="status"><i class="dot"></i><span>Desconectado</span></span>
     <span id="people" class="people" title="Personas conectadas"></span>
     <span id="expires" class="label"></span>
+    <button id="btnSync" class="btn" hidden title="Actualizar la pizarra sin recargar la página">🔄 Actualizar</button>
     <button id="btnEnd" class="btn" hidden></button>
   </header>
 
@@ -101,6 +102,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

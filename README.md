@@ -15,6 +15,8 @@ Pizarra en tiempo real para varias PCs. No necesita servidor propio: es una pág
 - Quien creó el tablero es el anfitrión. Con **⏹ Finalizar** aparece un aviso; al confirmar, la sesión se cierra para todos y se borra el contenido. Si el anfitrión cierra o recarga la pestaña, el navegador le pide confirmación y la sesión termina igual.
 - Cada sesión dura como máximo **1 semana**. Al cumplirse, se cierra sola y se borra el contenido. El tiempo restante se ve arriba (⏳).
 - Los participantes pueden salir con **🚪 Salir** sin afectar a los demás.
+- **🔄 Actualizar:** si algo no aparece, pulsa este botón en lugar de recargar la página. Un participante vuelve a recibir todo el contenido del anfitrión; el anfitrión reenvía la pizarra a todos. No recargues la pestaña del anfitrión: eso finaliza la sesión.
+- Si la conexión de un participante se corta un momento, al volver se reconecta y se pone al día solo.
 
 ## Herramientas
 

@@ -1184,6 +1184,7 @@ const net = {
   queue: [],
   chunks: new Map(),
   onInit: null,
+  syncWait: false,     // se pulsó 🔄 y se espera la respuesta del anfitrión
   endBytes: null,      // aviso de "fin" ya cifrado, para enviarlo al cerrar la pestaña
 };
 
@@ -1258,11 +1259,14 @@ function handle(m) {
     switch (m.t) {
       case 'hello':
         net.peers.set(m.f, { user: m.user, last: Date.now() });
-        const objs = [...objects.values()];
-        const bl = [...new Set(objs.filter((o) => o.type === 'file').map((o) => o.bid))].filter((b) => blobs.has(b)).map((b) => [b, blobs.get(b)]);
-        send({ t: 'init', to: m.f, objects: objs, blobs: bl, expires: net.expires });
+        sendInit(m.f);
         broadcastPeers();
         toast(`${m.user && m.user.name || 'Alguien'} se unió`);
+        break;
+      case 'sync':
+        net.peers.set(m.f, { user: m.user || (net.peers.get(m.f) || {}).user, last: Date.now() });
+        sendInit(m.f);
+        broadcastPeers();
         break;
       case 'ping': { const p = net.peers.get(m.f); if (p) p.last = Date.now(); break; }
       case 'bye': dropPeer(m.f); break;
@@ -1273,7 +1277,8 @@ function handle(m) {
     if (m.f === net.hostId) net.lastHost = Date.now();
     switch (m.t) {
       case 'init':
-        if (m.to !== me.id || net.ready) break;
+        if (net.ready) { if (m.to === me.id || m.to === '*') applySnapshot(m); break; }
+        if (m.to !== me.id) break;
         net.hostId = m.f;
         net.lastHost = Date.now();
         objects.clear();
@@ -1297,6 +1302,54 @@ function handle(m) {
         break;
     }
   }
+}
+
+// Estado completo de la pizarra, para quien pide "Actualizar".
+function sendInit(to) {
+  const objs = [...objects.values()];
+  const bl = [...new Set(objs.filter((o) => o.type === 'file').map((o) => o.bid))].filter((b) => blobs.has(b)).map((b) => [b, blobs.get(b)]);
+  send({ t: 'init', to, objects: objs, blobs: bl, expires: net.expires });
+}
+
+function applySnapshot(m) {
+  net.hostId = m.f;
+  net.lastHost = Date.now();
+  for (const [b, d] of m.blobs || []) blobs.set(b, d);
+  const keep = editing ? objects.get(editing.id) : null;
+  objects.clear();
+  for (const o of m.objects || []) objects.set(o.id, o);
+  if (keep && !objects.has(keep.id)) objects.set(keep.id, keep);
+  selection = new Set([...selection].filter((id) => objects.has(id)));
+  if (m.expires) net.expires = m.expires;
+  updateButtons();
+  requestDraw();
+  if (net.syncWait) { net.syncWait = false; toast('Pizarra actualizada'); }
+}
+
+// Botón 🔄: vuelve a pedir (o a enviar, si eres el anfitrión) todo el contenido sin recargar la página.
+function resync(manual) {
+  if (!net.role || !net.client) return;
+  if (!net.client.connected) {
+    setStatus('wait', 'Reconectando…');
+    try { net.client.reconnect(); } catch (_) { /* nada */ }
+    if (manual) toast('Reconectando…');
+    return;
+  }
+  if (net.role === 'host') {
+    sendInit('*');
+    broadcastPeers();
+    if (manual) toast('Pizarra reenviada a todos');
+  } else {
+    net.syncWait = manual;
+    send({ t: 'sync', user: meInfo() });
+    if (manual) setTimeout(() => { if (net.syncWait) { net.syncWait = false; toast('El anfitrión no responde. Inténtalo de nuevo.'); } }, 8000);
+  }
+}
+
+function onReconnected() {
+  if (!net.role) return;
+  setStatus('ok', net.role === 'host' ? 'Conectado · anfitrión' : 'Conectado');
+  resync(false);
 }
 
 function applyRemoteOps(ops) {
@@ -1328,7 +1381,8 @@ function connectBroker(topic, will) {
         c.subscribe(topic, { qos: 1, nl: true }, (err) => {
           if (err) { c.end(true); tryNext(); return; }
           // si se corta y vuelve, se vuelve a suscribir
-          c.on('connect', () => c.subscribe(topic, { qos: 1, nl: true }));
+          c.on('connect', () => c.subscribe(topic, { qos: 1, nl: true }, () => { if (net.client === c) onReconnected(); }));
+          c.on('offline', () => { if (net.client === c && net.role) setStatus('wait', 'Reconectando…'); });
           resolve(c);
         });
       });
@@ -1339,7 +1393,7 @@ function connectBroker(topic, will) {
 
 function resetNet() {
   net.role = null; net.code = null; net.topic = null; net.key = null; net.hostId = null;
-  net.peers = new Map(); net.lastHost = 0; net.expires = 0; net.ready = false; net.queue = [];
+  net.peers = new Map(); net.lastHost = 0; net.expires = 0; net.ready = false; net.queue = []; net.syncWait = false;
   net.chunks = new Map(); net.onInit = null; net.endBytes = null;
 }
 
@@ -1467,6 +1521,7 @@ function endSession(message) {
   $('#codeChip').textContent = '------';
   $('#expires').textContent = '';
   $('#btnEnd').hidden = true;
+  $('#btnSync').hidden = true;
   setStatus('', 'Desconectado');
   showStep('choice');
   lobbyMsg(message, true);
@@ -1485,6 +1540,7 @@ function onConnected() {
   setStatus('ok', net.role === 'host' ? 'Conectado · anfitrión' : 'Conectado');
   $('#btnEnd').textContent = net.role === 'host' ? '⏹ Finalizar' : '🚪 Salir';
   $('#btnEnd').hidden = false;
+  $('#btnSync').hidden = false;
   if (net.role === 'host') broadcastPeers();
   updateExpiry();
   requestDraw();
@@ -1642,6 +1698,8 @@ $('#btnCreate').onclick = async () => {
 $('#btnJoin').onclick = () => { joinBoard($('#codeInput').value); };
 $('#codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btnJoin').click(); });
 $('#codeInput').addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase(); });
+
+$('#btnSync').onclick = () => resync(true);
 
 // Finalizar (anfitrión) o salir (participante), con aviso.
 $('#btnEnd').onclick = () => {
