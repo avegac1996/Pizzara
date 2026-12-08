@@ -4,12 +4,17 @@ Pizarra en tiempo real para varias PCs. No necesita servidor propio: es una pág
 
 ## Cómo se usa
 
-1. Una persona abre la página y pulsa **Crear pizarra nueva**. Recibe un **código de 6 caracteres**.
-2. Comparte el **enlace** (botón 🔗 *Copiar enlace*) o solo el **código**.
-3. Los demás abren el enlace, o abren la página y escriben el código en **Unirse**.
-4. Todo lo que cualquiera dibuja, escribe, pega o mueve aparece en las demás PCs.
+1. Al abrir la página aparece solo un cuadro para el **código de acceso** (lo entrega el desarrollador).
+2. Con el código correcto se elige **Nuevo tablero** o **Unirse**.
+3. **Nuevo tablero** genera un código al azar de 6 caracteres. Compártelo, o comparte el enlace con el botón 🔗.
+4. En la otra PC se abre el enlace (o la página), se escribe el código de acceso y luego **Unirse** con el código del tablero.
 
-Si quien creó la pizarra cierra la pestaña, otro participante toma su lugar automáticamente con el mismo código y nadie pierde el contenido. Cada navegador guarda una copia local de la pizarra, así que si vuelves a abrir el enlace más tarde y no hay nadie conectado, se recupera lo que tenías.
+## Sesiones temporales
+
+- No se guarda nada: el contenido vive solo mientras la sesión está abierta.
+- Quien creó el tablero es el anfitrión. Con **⏹ Finalizar** aparece un aviso; al confirmar, la sesión se cierra para todos y se borra el contenido. Si el anfitrión cierra o recarga la pestaña, el navegador le pide confirmación y la sesión termina igual.
+- Cada sesión dura como máximo **1 semana**. Al cumplirse, se cierra sola y se borra el contenido. El tiempo restante se ve arriba (⏳).
+- Los participantes pueden salir con **🚪 Salir** sin afectar a los demás.
 
 ## Herramientas
 
@@ -55,4 +60,5 @@ Abre `http://localhost:8080` en dos pestañas o en dos PCs de la misma red.
 ## Limitaciones
 
 - La conexión usa el servidor público gratuito de PeerJS para "presentar" a las PCs; después los datos van directo entre ellas. Algunas redes corporativas muy cerradas pueden bloquear WebRTC.
-- Si todos cierran la pizarra, el contenido solo queda en el almacenamiento local de cada navegador.
+- El código de acceso se comprueba en el navegador (como hash) y el anfitrión rechaza a quien no lo envíe. Como la página es pública, no es una protección fuerte: sirve para que no entre cualquiera por accidente.
+- La sesión existe mientras la pestaña del anfitrión esté abierta; para que dure la semana completa, esa pestaña debe seguir abierta.

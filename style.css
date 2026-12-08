@@ -110,6 +110,19 @@ html, body {
 .or span { background: #fff; padding: 0 8px; position: relative; }
 .join { display: flex; gap: 8px; }
 .join input { flex: 1; text-transform: uppercase; letter-spacing: 3px; font-family: ui-monospace, Consolas, monospace; font-weight: 700; min-width: 0; }
+[hidden] { display: none !important; }
+.btn.danger { background: #e5484d; color: #fff; border-color: #e5484d; }
+.btn.danger:hover { background: #cf3b40; }
+.join .btn { flex: 1; }
+.join input + .btn { flex: 0 0 auto; }
+.gate input {
+  width: 220px; text-align: center; font-size: 28px; letter-spacing: 10px; padding: 12px;
+  border: 1px solid #dcdcd8; border-radius: 12px; outline: none; background: #fff;
+  box-shadow: 0 10px 40px rgba(0,0,0,.08); -webkit-user-select: text; user-select: text;
+}
+.gate input:focus { border-color: #1e1e1e; }
+.shake { animation: shake .35s; border-color: #e5484d !important; }
+@keyframes shake { 20%, 60% { transform: translateX(-8px); } 40%, 80% { transform: translateX(8px); } }
 .msg { margin: 0; font-size: 14px; color: #c0392b; min-height: 1em; }
 .msg button { margin-top: 8px; }
 

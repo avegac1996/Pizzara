@@ -36,7 +36,7 @@ const undoStack = [], redoStack = [];
 
 const me = {
   id: rid(),
-  name: localStorage.getItem('pz:name') || '',
+  name: '',
   color: USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)],
 };
 const meInfo = () => ({ id: me.id, name: me.name, color: me.color });
@@ -328,7 +328,6 @@ let flushT = null;
 function live(id) {
   pendingLive.add(id);
   if (!flushT) flushT = setTimeout(flushLive, 40);
-  scheduleSave();
   requestDraw();
 }
 function flushLive() {
@@ -346,7 +345,6 @@ function commit(changes, record = true) {
   send({ t: 'ops', ops: changes.map((c) => ({ id: c.id, o: c.after })) });
   if (record) { undoStack.push(changes); redoStack.length = 0; if (undoStack.length > 200) undoStack.shift(); }
   updateButtons();
-  scheduleSave();
   requestDraw();
 }
 
@@ -1048,6 +1046,18 @@ function exportPNG() {
   a.click();
 }
 
+
+/* ------------------------------ acceso ------------------------------ */
+// Código de acceso (solo lo conoce el desarrollador). Se guarda como hash SHA-256.
+const ACCESS_HASH = 'a2c0856afb1ddcc303bd7be6d29786e589f07ba03156d5b750312b63a2b56a23';
+const SESSION_MAX = 7 * 24 * 60 * 60 * 1000; // 1 semana
+let accessToken = null;
+
+async function sha256(t) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t));
+  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
 /* ------------------------------ red (PeerJS) ------------------------------ */
 const net = {
   role: null,          // 'host' | 'client' | null
@@ -1056,7 +1066,7 @@ const net = {
   hostConn: null,      // cliente -> anfitrión
   conns: new Map(),    // anfitrión: peerId -> { conn, user, last }
   lastHost: 0,
-  recovering: false,
+  expires: 0,
 };
 
 function send(msg, except) {
@@ -1076,7 +1086,6 @@ function applyRemoteOps(ops) {
     applyLocal(id, o);
   }
   updateButtons();
-  scheduleSave();
   requestDraw();
 }
 
@@ -1084,22 +1093,24 @@ function onData(msg, conn) {
   if (!msg || typeof msg !== 'object') return;
   if (net.role === 'host') {
     const e = net.conns.get(conn.peer);
-    if (e) e.last = Date.now();
+    if (!e) return;
+    e.last = Date.now();
+    if (msg.t === 'hello') {
+      if (msg.key !== accessToken) { // sin el código de acceso no entra
+        try { conn.send({ t: 'denied' }); } catch (_) { /* nada */ }
+        setTimeout(() => dropConn(conn.peer), 300);
+        return;
+      }
+      e.user = msg.user;
+      conn.send({ t: 'init', objects: [...objects.values()], expires: net.expires });
+      broadcastPeers();
+      toast(`${msg.user && msg.user.name || 'Alguien'} se unió`);
+      return;
+    }
+    if (!e.user) return; // aún no validado
     switch (msg.t) {
-      case 'hello':
-        if (e) e.user = msg.user;
-        conn.send({ t: 'init', objects: [...objects.values()] });
-        broadcastPeers();
-        toast(`${msg.user && msg.user.name || 'Alguien'} se unió`);
-        break;
-      case 'ops':
-        applyRemoteOps(msg.ops);
-        send(msg, conn);
-        break;
-      case 'cursor':
-        showCursor(msg);
-        send(msg, conn);
-        break;
+      case 'ops': applyRemoteOps(msg.ops); send(msg, conn); break;
+      case 'cursor': showCursor(msg); send(msg, conn); break;
     }
   } else if (net.role === 'client') {
     net.lastHost = Date.now();
@@ -1107,14 +1118,18 @@ function onData(msg, conn) {
       case 'init':
         objects.clear();
         for (const o of msg.objects || []) objects.set(o.id, o);
-        selection = new Set([...selection].filter((id) => objects.has(id)));
-        scheduleSave();
+        net.expires = msg.expires || 0;
+        updateExpiry();
+        selection.clear();
         requestDraw();
         break;
       case 'ops': applyRemoteOps(msg.ops); break;
       case 'peers': renderPeople(msg.list); break;
       case 'cursor': showCursor(msg); break;
-      case 'bye': onHostLost(); break;
+      case 'denied': endSession('Acceso denegado.'); break;
+      case 'end': endSession(msg.reason === 'expired'
+        ? 'La sesión llegó a su límite de 1 semana. Se cerró y se borró todo el contenido.'
+        : 'El anfitrión finalizó la sesión. Se borró todo el contenido.'); break;
     }
   }
 }
@@ -1154,8 +1169,7 @@ function setupHost(p, code) {
   net.peer = p;
   net.hostConn = null;
   net.conns = new Map();
-  net.recovering = false;
-  if (!objects.size) loadSaved(code);
+  net.expires = Date.now() + SESSION_MAX;
 
   p.on('connection', (conn) => {
     conn.on('open', () => net.conns.set(conn.peer, { conn, user: null, last: Date.now() }));
@@ -1184,10 +1198,11 @@ function setupClient({ peer, conn }, code) {
   net.peer = peer;
   net.hostConn = conn;
   net.lastHost = Date.now();
-  net.recovering = false;
   conn.on('data', (d) => onData(d, conn));
-  conn.on('close', () => { if (net.hostConn === conn) onHostLost(); });
-  conn.send({ t: 'hello', user: meInfo() });
+  conn.on('close', () => {
+    if (net.hostConn === conn) endSession('El anfitrión salió. La sesión terminó y se borró todo el contenido.');
+  });
+  conn.send({ t: 'hello', user: meInfo(), key: accessToken });
   onConnected();
 }
 
@@ -1199,49 +1214,53 @@ function broadcastPeers() {
   for (const id of [...remoteCursors.keys()]) if (!ids.has(id)) removeCursor(id);
 }
 
-// latido: el anfitrión avisa que sigue vivo; los clientes también
+// latido, caducidad de 1 semana y cuenta regresiva
 setInterval(() => {
+  if (!net.role) return;
+  if (net.expires && Date.now() >= net.expires) {
+    if (net.role === 'host') send({ t: 'end', reason: 'expired' });
+    endSession('La sesión llegó a su límite de 1 semana. Se cerró y se borró todo el contenido.');
+    return;
+  }
   if (net.role === 'host') {
     send({ t: 'ping' });
     const now = Date.now();
     for (const [id, e] of net.conns) if (now - e.last > 15000) dropConn(id);
-  } else if (net.role === 'client') {
+  } else {
     send({ t: 'ping' });
-    if (Date.now() - net.lastHost > 12000) onHostLost();
+    if (Date.now() - net.lastHost > 12000) endSession('Se perdió la conexión con el anfitrión. La sesión terminó.');
   }
+  updateExpiry();
 }, 3000);
 
-async function onHostLost() {
-  if (net.recovering || net.role !== 'client') return;
-  net.recovering = true;
-  const code = net.code;
-  try { net.peer.destroy(); } catch (_) { /* nada */ }
-  net.role = null; net.peer = null; net.hostConn = null;
-  renderPeople([meInfo()]);
-  setStatus('wait', 'Reconectando…');
-  await sleep(300 + Math.random() * 1500);
-  const r = await connectLoop(code, true);
-  if (r !== 'host' && r !== 'client') setStatus('err', 'Sin conexión');
+// Cierra la sesión local y borra todo el contenido de esta pantalla.
+function endSession(message) {
+  if (!net.role) return;
+  finishEditSilently();
+  drag = null;
+  try { net.peer && net.peer.destroy(); } catch (_) { /* nada */ }
+  net.role = null; net.peer = null; net.hostConn = null; net.conns = new Map(); net.code = null; net.expires = 0;
+  objects.clear();
+  selection.clear();
+  undoStack.length = 0;
+  redoStack.length = 0;
+  pendingLive.clear();
+  for (const id of [...remoteCursors.keys()]) removeCursor(id);
+  renderPeople([]);
+  updateButtons();
+  requestDraw();
+  history.replaceState(null, '', location.pathname);
+  $('#codeChip').textContent = '------';
+  $('#expires').textContent = '';
+  setStatus('', 'Desconectado');
+  showStep('choice');
+  lobbyMsg(message, true);
 }
 
-// Une a una sesión; si nadie la tiene abierta y se puede, la toma como anfitrión.
-async function connectLoop(code, canClaim) {
-  net.code = code;
-  let claim = false;
-  for (let i = 0; i < 12; i++) {
-    if (claim) {
-      try { const p = await openHost(code); setupHost(p, code); return 'host'; }
-      catch (e) { if (e.type !== 'unavailable-id') console.warn('host', e.type); }
-    }
-    try { const r = await openClient(code); setupClient(r, code); return 'client'; }
-    catch (e) {
-      console.warn('cliente', e.type);
-      if (e.type === 'peer-unavailable' && !canClaim) return 'notfound';
-    }
-    claim = canClaim;
-    await sleep(700 + Math.random() * 1300);
-  }
-  return 'fail';
+function finishEditSilently() {
+  if (!editing) return;
+  editing = null;
+  ed.style.display = 'none';
 }
 
 async function createBoard() {
@@ -1252,27 +1271,33 @@ async function createBoard() {
       const p = await openHost(code);
       objects.clear();
       setupHost(p, code);
-      return true;
+      return;
     } catch (e) {
-      if (e.type !== 'unavailable-id') { console.warn(e); lobbyMsg('No se pudo conectar al servidor. Revisa tu internet e inténtalo de nuevo.'); setStatus('err', 'Sin conexión'); return false; }
+      if (e.type !== 'unavailable-id') break;
     }
   }
-  return false;
+  setStatus('err', 'Sin conexión');
+  lobbyMsg('No se pudo crear la pizarra. Revisa tu internet e inténtalo de nuevo.');
 }
 
 async function joinBoard(code) {
   code = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (code.length !== 6) { lobbyMsg('El código tiene 6 caracteres.'); return; }
+  if (code.length !== 6) { lobbyMsg('El código del tablero tiene 6 caracteres.'); return; }
   lobbyMsg('Conectando…', true);
   setStatus('wait', 'Conectando…');
-  const r = await connectLoop(code, hasSaved(code));
-  if (r === 'notfound') {
-    setStatus('err', 'No encontrada');
-    lobbyMsg(`No hay nadie con la pizarra ${code} abierta.`, false, code);
-  } else if (r === 'fail') {
-    setStatus('err', 'Sin conexión');
-    lobbyMsg('No se pudo conectar. Puede que una red o firewall bloquee la conexión.');
+  for (let i = 0; i < 3; i++) {
+    try { setupClient(await openClient(code), code); return; }
+    catch (e) {
+      if (e.type === 'peer-unavailable') {
+        setStatus('err', 'No encontrada');
+        lobbyMsg(`No hay ninguna pizarra activa con el código ${code}.`);
+        return;
+      }
+      await sleep(1000);
+    }
   }
+  setStatus('err', 'Sin conexión');
+  lobbyMsg('No se pudo conectar. Puede que una red o firewall bloquee la conexión.');
 }
 
 function onConnected() {
@@ -1280,17 +1305,32 @@ function onConnected() {
   $('#codeChip').textContent = net.code;
   history.replaceState(null, '', location.pathname + '?c=' + net.code);
   setStatus('ok', net.role === 'host' ? 'Conectado · anfitrión' : 'Conectado');
+  $('#btnEnd').textContent = net.role === 'host' ? '⏹ Finalizar' : '🚪 Salir';
+  $('#btnEnd').hidden = false;
   if (net.role === 'host') broadcastPeers();
+  updateExpiry();
   requestDraw();
+}
+
+function updateExpiry() {
+  const el = $('#expires');
+  if (!net.expires) { el.textContent = ''; return; }
+  const ms = Math.max(0, net.expires - Date.now());
+  const d = Math.floor(ms / 86400000), h = Math.floor(ms % 86400000 / 3600000), m = Math.floor(ms % 3600000 / 60000);
+  el.textContent = '⏳ ' + (d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`);
+  el.title = 'La sesión se cierra y se borra el ' + new Date(net.expires).toLocaleString();
 }
 
 function shareLink() {
   return location.origin + location.pathname + '?c=' + net.code;
 }
 
-window.addEventListener('beforeunload', () => {
-  if (net.role === 'host') send({ t: 'bye' });
-  saveNow();
+// Al cerrar o recargar: el navegador pide confirmación al anfitrión.
+window.addEventListener('beforeunload', (e) => {
+  if (net.role === 'host') { e.preventDefault(); e.returnValue = ''; }
+});
+window.addEventListener('pagehide', () => {
+  if (net.role === 'host') send({ t: 'end', reason: 'host' });
   try { net.peer && net.peer.destroy(); } catch (_) { /* nada */ }
 });
 
@@ -1338,26 +1378,6 @@ function removeCursor(id) {
   if (c) { c.el.remove(); remoteCursors.delete(id); }
 }
 
-/* ------------------------------ guardado local ------------------------------ */
-let saveT = null;
-function scheduleSave() {
-  if (!net.code) return;
-  clearTimeout(saveT);
-  saveT = setTimeout(saveNow, 1000);
-}
-function saveNow() {
-  if (!net.code) return;
-  try { localStorage.setItem('pz:b:' + net.code, JSON.stringify([...objects.values()])); }
-  catch (_) { /* sin espacio: se ignora */ }
-}
-function hasSaved(code) { return !!localStorage.getItem('pz:b:' + code); }
-function loadSaved(code) {
-  try {
-    const arr = JSON.parse(localStorage.getItem('pz:b:' + code) || '[]');
-    for (const o of arr) objects.set(o.id, o);
-  } catch (_) { /* nada */ }
-}
-
 /* ------------------------------ interfaz ------------------------------ */
 function setStatus(kind, text) {
   const s = $('#status');
@@ -1400,30 +1420,42 @@ async function copyText(t, okMsg) {
 $('#btnCopyLink').onclick = () => net.code && copyText(shareLink(), 'Enlace copiado. ¡Compártelo!');
 $('#codeChip').onclick = () => net.code && copyText(net.code, 'Código copiado');
 
-function lobbyMsg(text, neutral, claimCode) {
+function lobbyMsg(text, neutral) {
   $('#lobby').classList.remove('hidden');
   const m = $('#lobbyMsg');
   m.style.color = neutral ? '#555' : '';
   m.textContent = text;
-  if (claimCode) {
-    const b = document.createElement('button');
-    b.className = 'btn';
-    b.textContent = `Abrir una pizarra nueva con el código ${claimCode}`;
-    b.onclick = async () => {
-      lobbyMsg('Creando…', true);
-      try { const p = await openHost(claimCode); setupHost(p, claimCode); }
-      catch (_) { joinBoard(claimCode); }
-    };
-    m.appendChild(document.createElement('br'));
-    m.appendChild(b);
-  }
 }
 
+function showStep(step) {
+  $('#lobby').classList.remove('hidden');
+  $('#stepGate').hidden = step !== 'gate';
+  $('#stepChoice').hidden = step !== 'choice';
+  setTimeout(() => (step === 'gate' ? $('#gateInput') : $('#nameInput')).focus(), 0);
+}
+
+// Pantalla de acceso: solo un cuadro para el código.
+async function tryGate() {
+  const v = $('#gateInput').value.trim();
+  if (!v) return;
+  const token = await sha256('pizarra:' + v);
+  if (token !== ACCESS_HASH) {
+    const g = $('#gateInput');
+    g.value = '';
+    g.classList.remove('shake'); void g.offsetWidth; g.classList.add('shake');
+    return;
+  }
+  accessToken = token;
+  $('#gateInput').value = '';
+  showStep('choice');
+  const code = new URLSearchParams(location.search).get('c');
+  if (code) $('#codeInput').value = code.toUpperCase();
+}
+$('#gateInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') tryGate(); });
+$('#gateInput').addEventListener('input', (e) => { if (e.target.value.length >= 6) tryGate(); });
+
 function ensureName() {
-  let n = $('#nameInput').value.trim();
-  if (!n) n = me.name || 'Invitado ' + Math.floor(10 + Math.random() * 90);
-  me.name = n;
-  localStorage.setItem('pz:name', n);
+  me.name = $('#nameInput').value.trim() || 'Invitado ' + Math.floor(10 + Math.random() * 90);
 }
 
 $('#btnCreate').onclick = async () => {
@@ -1435,28 +1467,41 @@ $('#btnJoin').onclick = () => { ensureName(); joinBoard($('#codeInput').value); 
 $('#codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btnJoin').click(); });
 $('#codeInput').addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase(); });
 
+// Finalizar (anfitrión) o salir (participante), con aviso.
+$('#btnEnd').onclick = () => {
+  const host = net.role === 'host';
+  $('#endTitle').textContent = host ? '¿Finalizar la sesión?' : '¿Salir de la pizarra?';
+  $('#endText').textContent = host
+    ? 'Si finalizas, la sesión se cierra para todos y se borra todo el contenido de la pizarra. No se podrá recuperar.'
+    : 'Saldrás de la pizarra. Los demás podrán seguir trabajando mientras el anfitrión la mantenga abierta.';
+  $('#endConfirm').textContent = host ? 'Finalizar y borrar' : 'Salir';
+  $('#endModal').classList.remove('hidden');
+};
+$('#endCancel').onclick = () => $('#endModal').classList.add('hidden');
+$('#endConfirm').onclick = () => {
+  $('#endModal').classList.add('hidden');
+  if (net.role === 'host') {
+    send({ t: 'end', reason: 'host' });
+    setTimeout(() => endSession('Finalizaste la sesión. Se borró todo el contenido.'), 300);
+  } else {
+    endSession('Saliste de la pizarra.');
+  }
+};
+
 /* ------------------------------ inicio ------------------------------ */
 function init() {
+  // Limpia datos que guardaba la versión anterior.
+  Object.keys(localStorage).filter((k) => k.startsWith('pz:')).forEach((k) => localStorage.removeItem(k));
   resize();
   setColor(COLORS[0]);
   setWidth(4);
   setTool('pen');
   updateButtons();
-  $('#nameInput').value = me.name;
-  $('#lobbyMsg').textContent = '';
-
   if (typeof Peer === 'undefined') {
+    showStep('choice');
     lobbyMsg('No se pudo cargar la librería de conexión (PeerJS). Revisa tu internet.');
     return;
   }
-
-  const code = new URLSearchParams(location.search).get('c');
-  if (code) {
-    $('#codeInput').value = code.toUpperCase();
-    if (me.name) joinBoard(code);           // ya tiene nombre: entra directo
-    else $('#nameInput').focus();
-  } else {
-    $('#nameInput').focus();
-  }
+  showStep('gate');
 }
 init();

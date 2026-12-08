@@ -23,6 +23,8 @@
     <span class="sep"></span>
     <span id="status" class="status"><i class="dot"></i><span>Desconectado</span></span>
     <span id="people" class="people" title="Personas conectadas"></span>
+    <span id="expires" class="label"></span>
+    <button id="btnEnd" class="btn" hidden></button>
   </header>
 
   <!-- Herramientas -->
@@ -68,19 +70,35 @@
 
   <!-- Pantalla de inicio -->
   <div id="lobby" class="overlay">
-    <div class="card">
+    <!-- Paso 1: solo el cuadro del código de acceso -->
+    <div id="stepGate" class="gate">
+      <input id="gateInput" type="password" inputmode="numeric" maxlength="6" autocomplete="off" aria-label="Código" />
+    </div>
+    <!-- Paso 2: nuevo tablero o unirse -->
+    <div id="stepChoice" class="card" hidden>
       <h1>🖍️ Pizarra colaborativa</h1>
-      <p class="muted">Dibuja, escribe, pega imágenes y edita en tiempo real con otras personas.</p>
-      <label class="field">Tu nombre
+      <label class="field">Tu nombre (opcional)
         <input id="nameInput" maxlength="20" placeholder="Ej. Ana" />
       </label>
-      <button id="btnCreate" class="btn primary big">✨ Crear pizarra nueva</button>
-      <div class="or"><span>o únete con un código</span></div>
+      <button id="btnCreate" class="btn primary big">✨ Nuevo tablero</button>
+      <div class="or"><span>o únete a un tablero</span></div>
       <div class="join">
         <input id="codeInput" maxlength="6" placeholder="CÓDIGO" autocomplete="off" />
         <button id="btnJoin" class="btn big">Unirse</button>
       </div>
       <p id="lobbyMsg" class="msg"></p>
+    </div>
+  </div>
+
+  <!-- Aviso al finalizar / salir -->
+  <div id="endModal" class="overlay hidden">
+    <div class="card">
+      <h1 id="endTitle"></h1>
+      <p id="endText" class="muted"></p>
+      <div class="join">
+        <button id="endCancel" class="btn big">Cancelar</button>
+        <button id="endConfirm" class="btn big danger"></button>
+      </div>
     </div>
   </div>
 
