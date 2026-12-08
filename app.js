@@ -1431,7 +1431,7 @@ function showStep(step) {
   $('#lobby').classList.remove('hidden');
   $('#stepGate').hidden = step !== 'gate';
   $('#stepChoice').hidden = step !== 'choice';
-  setTimeout(() => (step === 'gate' ? $('#gateInput') : $('#nameInput')).focus(), 0);
+  setTimeout(() => step === 'gate' && $('#gateInput').focus(), 0);
 }
 
 // Pantalla de acceso: solo un cuadro para el código.
@@ -1455,7 +1455,7 @@ $('#gateInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') tryG
 $('#gateInput').addEventListener('input', (e) => { if (e.target.value.length >= 6) tryGate(); });
 
 function ensureName() {
-  me.name = $('#nameInput').value.trim() || 'Invitado ' + Math.floor(10 + Math.random() * 90);
+  if (!me.name) me.name = 'Invitado ' + Math.floor(10 + Math.random() * 90);
 }
 
 $('#btnCreate').onclick = async () => {
