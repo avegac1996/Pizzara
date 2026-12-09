@@ -69,6 +69,6 @@ Abre `http://localhost:8080` en dos pestañas o en dos PCs de la misma red.
 ## Limitaciones
 
 - Usa los servidores MQTT públicos y gratuitos de EMQX (y de HiveMQ como respaldo). Solo reenvían mensajes cifrados y no guardan nada, pero no tienen garantía de servicio.
-- Si la conexión del anfitrión se corta, los demás lo esperan hasta 45 segundos; si no vuelve, la sesión termina para todos.
+- Si el anfitrión minimiza la ventana o se le corta la conexión, los demás no se salen: esperan con el aviso "El anfitrión no responde" y, cuando vuelve, la pizarra se actualiza sola. Solo si pasan 30 minutos sin noticias suyas la sesión termina.
 - El código de acceso se comprueba en el navegador (como hash) y además es parte de la clave de cifrado: sin él no se puede leer ni escribir en un tablero. Como la página es pública, no es una protección fuerte: sirve para que no entre cualquiera por accidente.
 - La sesión existe mientras la pestaña del anfitrión esté abierta; para que dure las 12 horas completas, esa pestaña debe seguir abierta.

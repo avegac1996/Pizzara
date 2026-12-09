@@ -1185,6 +1185,8 @@ const net = {
   hostId: null,
   peers: new Map(),    // anfitrión: id -> { user, last }
   lastHost: 0,
+  hostAway: false,     // participante: el anfitrión no responde (pestaña minimizada, red…)
+  lastSyncAsk: 0,
   expires: 0,
   ready: false,
   queue: [],
@@ -1366,7 +1368,15 @@ function handle(m) {
       case 'cursor': showCursor(m); break;
     }
   } else if (net.role === 'client') {
-    if (m.f === net.hostId) net.lastHost = Date.now();
+    if (m.f === net.hostId && !(m.t === 'end' && m.reason === 'lost')) {
+      net.lastHost = Date.now();
+      if (net.hostAway && net.ready) {
+        // el anfitrión volvió: se pide el contenido por si hubo cambios mientras tanto
+        net.hostAway = false;
+        setStatus('ok', 'Conectado');
+        if (m.t !== 'init') resync(false);
+      }
+    }
     switch (m.t) {
       case 'init':
         if (net.ready) { if (m.to === me.id || m.to === '*') applySnapshot(m); break; }
@@ -1389,8 +1399,8 @@ function handle(m) {
       case 'cursor': showCursor(m); break;
       case 'end':
         if (net.ready && m.f === net.hostId && m.reason === 'lost') {
-          // el anfitrión perdió la conexión: se espera hasta 45 s a que vuelva
-          net.lastHost = Date.now() + 30000;
+          // el anfitrión perdió la conexión: se espera a que vuelva, sin cerrar la pizarra
+          net.hostAway = true;
           setStatus('wait', 'El anfitrión se desconectó, esperando…');
           break;
         }
@@ -1489,7 +1499,7 @@ function connectBroker(topic, will) {
 
 function resetNet() {
   net.role = null; net.code = null; net.topic = null; net.key = null; net.hostId = null;
-  net.peers = new Map(); net.lastHost = 0; net.expires = 0; net.ready = false; net.queue = []; net.syncWait = false;
+  net.peers = new Map(); net.lastHost = 0; net.hostAway = false; net.lastSyncAsk = 0; net.expires = 0; net.ready = false; net.queue = []; net.syncWait = false;
   net.sending = new Set(); net.upProgress = new Map(); net.rxSeen = new Map(); net.rx = new Map();
   net.chunks = new Map(); net.onInit = null; net.endBytes = null;
 }
@@ -1577,8 +1587,11 @@ function broadcastPeers() {
   for (const id of [...remoteCursors.keys()]) if (!ids.has(id)) removeCursor(id);
 }
 
-// latido, caducidad de 12 horas y cuenta regresiva
-setInterval(() => {
+// latido, caducidad de 12 horas y cuenta regresiva.
+// Corre desde un Worker: el navegador frena los temporizadores de las pestañas
+// minimizadas, pero no los de un Worker; así el anfitrión sigue avisando que está.
+const HOST_GIVEUP = 30 * 60 * 1000; // sin noticias del anfitrión por 30 min: se cierra
+function heartbeat() {
   if (!net.role || (net.role === 'client' && !net.ready)) return;
   if (net.expires && Date.now() >= net.expires) {
     if (net.role === 'host') send({ t: 'end', reason: 'expired' });
@@ -1590,15 +1603,36 @@ setInterval(() => {
   if (net.role === 'host') {
     const now = Date.now();
     for (const [id, p] of net.peers) if (now - p.last > 15000) dropPeer(id);
-  } else if (Date.now() - net.lastHost > 15000) {
-    endSession('Se perdió la conexión con el anfitrión. La sesión terminó.');
-    return;
+  } else {
+    const quiet = Date.now() - net.lastHost;
+    if (quiet > HOST_GIVEUP) {
+      endSession('El anfitrión no volvió en 30 minutos. La sesión terminó.');
+      return;
+    }
+    if (quiet > 15000) net.hostAway = true;
+    // mientras no responda, se le pide el contenido cada 10 s; cuando vuelva, contesta
+    if (net.hostAway && net.client && net.client.connected && Date.now() - net.lastSyncAsk > 10000) {
+      net.lastSyncAsk = Date.now();
+      send({ t: 'sync', user: meInfo() });
+    }
   }
-  if (net.role === 'client' && net.lastHost > Date.now()) setStatus('wait', 'El anfitrión se desconectó, esperando…');
+  if (net.role === 'client' && net.hostAway) setStatus('wait', 'El anfitrión no responde, esperando… (no cierres la pestaña)');
   else setStatus(net.client && net.client.connected ? 'ok' : 'wait',
     net.client && net.client.connected ? (net.role === 'host' ? 'Conectado · anfitrión' : 'Conectado') : 'Reconectando…');
   updateExpiry();
-}, 3000);
+}
+(function startHeartbeat() {
+  let last = 0;
+  const tick = () => { const now = Date.now(); if (now - last < 2500) return; last = now; heartbeat(); };
+  try {
+    const src = 'setInterval(() => postMessage(0), 3000);';
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+    w.onmessage = tick;
+  } catch (_) { /* sin Worker: solo el temporizador normal */ }
+  setInterval(tick, 3000);
+  // al volver a la pestaña, se avisa de inmediato
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { last = 0; tick(); } });
+})();
 
 // Cierra la sesión local y borra todo el contenido de esta pantalla.
 function endSession(message) {
